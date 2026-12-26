@@ -218,7 +218,7 @@ class GeometryPanel(Widget):
                 self._atom_label(j),
                 self._atom_label(k),
                 self._atom_label(l),
-                f"{angle:.3f}",
+                f"{round(angle, 3) + 0.0:.3f}",  # + 0.0 turns -0.000 into 0.000
                 key=f"{i}-{j}-{k}-{l}#{row_idx}",
             )
         self._restore_cursor(table, selected_row_keys.get("tab-dihedrals"))

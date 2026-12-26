@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.ndimage import zoom
+from scipy.ndimage import map_coordinates, spline_filter, zoom
 from skimage.measure import marching_cubes
 
 from .parsers import BOHR_TO_ANGSTROM, CubeData
@@ -23,30 +23,43 @@ def extract_isosurfaces(
     isovalue: float = 0.05,
     step: int = 1,
     upsample: int = 1,
+    smooth_normals: bool = False,
 ) -> list[IsosurfaceMesh]:
     data = cube_data.data[::step, ::step, ::step]
-    spacing_bohr = step * np.linalg.norm(cube_data.axes, axis=1)
+    axes_ang = step * cube_data.axes * BOHR_TO_ANGSTROM  # rows: one voxel step along each axis
     if upsample > 1:
         data = zoom(data, upsample, order=3)
-        spacing_bohr = spacing_bohr / upsample
+        axes_ang = axes_ang / upsample
     origin_ang = cube_data.origin * BOHR_TO_ANGSTROM
-    spacing_ang = spacing_bohr * BOHR_TO_ANGSTROM
+    to_gradient = np.linalg.inv(axes_ang).T  # per-voxel derivatives -> Cartesian gradient
+    left_handed = np.linalg.det(axes_ang) < 0
+
+    if smooth_normals:
+        # Cubic interpolation of the field gradient removes the shading bands that
+        # marching cubes' per-voxel normals leave at high resolution.
+        gradient = [spline_filter(g, order=3) for g in np.gradient(data)]
 
     meshes = []
     for level, color in [(isovalue, COLOR_POSITIVE), (-isovalue, COLOR_NEGATIVE)]:
         if data.max() < level or data.min() > level:
             continue
-        verts, faces, normals, _ = marching_cubes(data, level, spacing=spacing_ang)
-        world_verts = origin_ang + verts
+        verts, faces, descent, _ = marching_cubes(data, level)
+        normals = -descent  # the gradient, toward increasing values
+        world_verts = origin_ang + verts @ axes_ang
+        if smooth_normals:
+            normals = np.column_stack(
+                [map_coordinates(g, verts.T, order=3, prefilter=False) for g in gradient]
+            )
+        normals = normals @ to_gradient
         # Normalize normals
         norms = np.linalg.norm(normals, axis=1, keepdims=True)
         norms[norms < 1e-10] = 1.0
         normals = normals / norms
-        # marching_cubes normals are the gradient (toward increasing values).
         # For positive isovalue the gradient points inward (into the lobe),
         # so flip normals outward and reverse face winding to match.
         if level > 0:
             normals = -normals
+        if (level > 0) != left_handed:
             faces = faces[:, ::-1]
         meshes.append(IsosurfaceMesh(world_verts, faces, normals, color))
 

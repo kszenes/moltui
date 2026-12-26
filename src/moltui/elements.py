@@ -165,6 +165,40 @@ class Atom:
     position: np.ndarray  # shape (3,)
 
 
+# Below this size, testing every pair is instant and avoids importing scipy.spatial.
+_ALL_PAIRS_MAX_ATOMS = 200
+
+
+def _bonded_pairs(
+    positions: np.ndarray,
+    radii: np.ndarray,
+    others: np.ndarray,
+    other_radii: np.ndarray,
+    tolerance: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Indices (i, j) where others[j] is within bonding distance of positions[i].
+
+    Pairs are sorted by i, then j.
+    """
+    n, m = len(positions), len(others)
+    if n * m <= _ALL_PAIRS_MAX_ATOMS**2:
+        i_idx, j_idx = (idx.ravel() for idx in np.indices((n, m)))
+    else:
+        from scipy.spatial import cKDTree
+
+        # Slightly enlarged: the exact cutoff is applied below.
+        reach = (radii.max() + other_radii.max()) * tolerance * (1 + 1e-9)
+        pairs = cKDTree(positions).sparse_distance_matrix(
+            cKDTree(others), reach, output_type="ndarray"
+        )
+        order = np.lexsort((pairs["j"], pairs["i"]))
+        i_idx, j_idx = pairs["i"][order], pairs["j"][order]
+    delta = others[j_idx] - positions[i_idx]
+    cutoff = (radii[i_idx] + other_radii[j_idx]) * tolerance
+    bonded = np.einsum("ij,ij->i", delta, delta) < cutoff * cutoff
+    return i_idx[bonded], j_idx[bonded]
+
+
 @dataclass
 class Molecule:
     atoms: list[Atom]
@@ -245,6 +279,7 @@ class Molecule:
         return results
 
     def get_dihedrals(self) -> list[tuple[int, int, int, int, float]]:
+        """Return (i, j, k, l, angle) with signed IUPAC angles in (-180, 180] degrees."""
         adj = self._adjacency()
         directed = self._directed_bond_vectors()
         results = []
@@ -265,10 +300,10 @@ class Molecule:
                     b3 = directed[(k, l)]
                     n1 = np.cross(b1, b2)
                     n2 = np.cross(b2, b3)
-                    n1_norm = np.linalg.norm(n1) + 1e-10
-                    n2_norm = np.linalg.norm(n2) + 1e-10
-                    cos_d = np.dot(n1, n2) / (n1_norm * n2_norm)
-                    angle = float(np.degrees(np.arccos(np.clip(cos_d, -1.0, 1.0))))
+                    sin_d = np.linalg.norm(b2) * np.dot(b1, n2)
+                    angle = float(np.degrees(np.arctan2(sin_d, np.dot(n1, n2))))
+                    if angle < -179.9995:  # same as +180, which rounding would make flicker
+                        angle = 180.0
                     results.append((i, j, k, l, angle))
         return results
 
@@ -299,18 +334,19 @@ class Molecule:
         # also acquire their cross-cell bonded partners.
         target_positions = np.array([a.position for a in new_atoms], dtype=np.float64)
         target_radii = np.array([a.element.covalent_radius for a in new_atoms], dtype=np.float64)
+        positions = np.array([a.position for a in self.atoms], dtype=np.float64)
+        radii = np.array([a.element.covalent_radius for a in self.atoms], dtype=np.float64)
 
         for s0, s1, s2 in product((-1, 0, 1), repeat=3):
             if (s0, s1, s2) == (0, 0, 0):
                 continue
             disp = s0 * self.lattice[0] + s1 * self.lattice[1] + s2 * self.lattice[2]
-            for atom_j in self.atoms:
+            _, bonded = _bonded_pairs(
+                target_positions, target_radii, positions + disp, radii, bond_tolerance
+            )
+            for j in np.unique(bonded):
+                atom_j = self.atoms[j]
                 shifted = atom_j.position + disp
-                deltas = target_positions - shifted
-                dist_sq = np.einsum("ij,ij->i", deltas, deltas)
-                max_bond = (target_radii + atom_j.element.covalent_radius) * bond_tolerance
-                if not np.any(dist_sq < max_bond * max_bond):
-                    continue
                 key = tuple(np.round(shifted * 1000).astype(int).tolist())
                 if key in existing:  # type: ignore[comparison-overlap]
                     continue
@@ -369,17 +405,11 @@ class Molecule:
             [atom.element.covalent_radius for atom in self.atoms], dtype=np.float64
         )
 
-        # Same pair ordering as nested loops: i outer, j inner (i < j).
-        i_idx, j_idx = np.triu_indices(n, k=1)
-        delta = positions[i_idx] - positions[j_idx]
-        dist_sq = np.einsum("ij,ij->i", delta, delta)
-
-        max_bond = (covalent_radii[i_idx] + covalent_radii[j_idx]) * tolerance
-        is_bonded = dist_sq < (max_bond * max_bond)
-
-        self.bonds = [
-            (int(i), int(j)) for i, j in zip(i_idx[is_bonded], j_idx[is_bonded], strict=False)
-        ]
+        i_idx, j_idx = _bonded_pairs(
+            positions, covalent_radii, positions, covalent_radii, tolerance
+        )
+        unique = i_idx < j_idx
+        self.bonds = list(zip(i_idx[unique].tolist(), j_idx[unique].tolist()))
         self.bond_shifts = None
 
     def detect_bonds_auto(self, tolerance: float = 1.3):
@@ -414,26 +444,17 @@ class Molecule:
         for s0, s1, s2 in product((-1, 0, 1), repeat=3):
             disp = s0 * self.lattice[0] + s1 * self.lattice[1] + s2 * self.lattice[2]
             shifted = positions + disp
-            for i in range(n):
-                # Restrict to unique unordered pairs:
-                #   * For different atoms, take only i < j (any shift).
-                #   * For the same atom, take only the lex-positive half of
-                #     the shift to avoid double-counting (i,i,s) and (i,i,-s);
-                #     drop the trivial zero shift.
-                if (s0, s1, s2) == (0, 0, 0):
-                    j_start = i + 1
-                else:
-                    j_start = i
-                for j in range(j_start, n):
-                    if i == j:
-                        if (s0, s1, s2) <= (0, 0, 0):
-                            continue
-                    delta = shifted[j] - positions[i]
-                    dist_sq = float(delta @ delta)
-                    cutoff = (radii[i] + radii[j]) * tolerance
-                    if dist_sq < cutoff * cutoff:
-                        bonds.append((i, j))
-                        shifts.append((s0, s1, s2))
+            i_idx, j_idx = _bonded_pairs(positions, radii, shifted, radii, tolerance)
+            # Restrict to unique unordered pairs:
+            #   * For different atoms, take only i < j (any shift).
+            #   * For the same atom, take only the lex-positive half of
+            #     the shift to avoid double-counting (i,i,s) and (i,i,-s);
+            #     drop the trivial zero shift.
+            unique = i_idx < j_idx
+            if (s0, s1, s2) > (0, 0, 0):
+                unique |= i_idx == j_idx
+            bonds.extend(zip(i_idx[unique].tolist(), j_idx[unique].tolist()))
+            shifts.extend([(s0, s1, s2)] * int(unique.sum()))
 
         self.bonds = bonds
         self.bond_shifts = shifts

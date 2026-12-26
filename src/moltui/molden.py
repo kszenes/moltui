@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -122,11 +124,15 @@ def load_molden_data(filepath: str | Path) -> OrbitalData:
     )
 
 
+_AO_CHUNK_POINTS = 50_000
+
+
 def evaluate_mo(
     orbital_data: OrbitalData,
     mo_index: int,
     grid_shape: tuple[int, int, int] = (60, 60, 60),
     padding: float = 5.0,
+    cache_aos: bool = True,
 ) -> CubeData:
     """Evaluate a molecular orbital on a 3D grid. Returns CubeData.
 
@@ -135,10 +141,8 @@ def evaluate_mo(
     grid (different MO index) skip the expensive GTO evaluation and only do a
     float32 matrix-vector multiply — roughly 100x faster.
 
-    TODO: for very large grids (e.g. 160³ export) the float32 AO matrix can
-    exceed available RAM (~5 GiB for 32 atoms at 160³).  If that becomes a
-    problem, add chunked z-slice evaluation via eval_mo_direct so the full
-    matrix is never materialised.
+    For large one-off grids pass cache_aos=False: the MO is then evaluated directly,
+    without storing the AO matrix, and the cache is left alone.
     """
     if orbital_data.n_mos == 0:
         raise ValueError("No molecular orbitals are available in this data")
@@ -155,27 +159,38 @@ def evaluate_mo(
     if orbital_data._gto_prepared_cache is None:
         orbital_data._gto_prepared_cache = prepare_gto_cache(basis.shells, basis.spherical)
 
+    mo_vec = basis.mo_coefficients[:, mo_index].astype(np.float32, copy=False)
     cache_key = (grid_shape, float(padding))
     if orbital_data._ao_cache_values is not None and orbital_data._ao_cache_key == cache_key:
-        ao = orbital_data._ao_cache_values
+        mo_vals = orbital_data._ao_cache_values @ mo_vec
     else:
         x = np.linspace(min_c[0], max_c[0], nx)
         y = np.linspace(min_c[1], max_c[1], ny)
         z = np.linspace(min_c[2], max_c[2], nz)
         xx, yy, zz = np.meshgrid(x, y, z, indexing="ij")
         grid_points = np.column_stack([xx.ravel(), yy.ravel(), zz.ravel()])
-        # eval_gto returns float32; store directly without an extra copy.
-        ao = eval_gto(
-            basis.shells,
-            grid_points,
-            basis.spherical,
-            prepared_cache=orbital_data._gto_prepared_cache,
-        )
-        orbital_data._ao_cache_values = ao
-        orbital_data._ao_cache_key = cache_key
 
-    mo_vec = basis.mo_coefficients[:, mo_index].astype(np.float32, copy=False)
-    mo_vals = ao @ mo_vec
+        def evaluate(start: int, mo_vec: np.ndarray | None = None) -> np.ndarray:
+            return eval_gto(
+                basis.shells,
+                grid_points[start : start + _AO_CHUNK_POINTS],
+                basis.spherical,
+                prepared_cache=orbital_data._gto_prepared_cache,
+                mo_vec=mo_vec,
+            )
+
+        # NumPy releases the GIL, so chunks evaluate in parallel.
+        starts = range(0, len(grid_points), _AO_CHUNK_POINTS)
+        with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+            if cache_aos:
+                ao = np.concatenate(list(pool.map(evaluate, starts)))
+                orbital_data._ao_cache_values = ao
+                orbital_data._ao_cache_key = cache_key
+                mo_vals = ao @ mo_vec
+            else:
+                mo_vals = np.concatenate(
+                    list(pool.map(lambda start: evaluate(start, mo_vec), starts))
+                )
 
     origin = min_c
     axes = np.diag(

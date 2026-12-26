@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from moltui.parsers import parse_zmat
+from moltui.parsers import parse_zmat, parse_zmat_text
 
 WATER_ZMAT = """\
 O
@@ -179,3 +179,18 @@ def test_parse_zmat_smoke(tmp_path: Path):
         mol = parse_zmat(zmat_file)
         assert len(mol.atoms) > 0
         assert all(a.position.shape == (3,) for a in mol.atoms)
+
+
+def _signed_dihedral(p0, p1, p2, p3) -> float:
+    """IUPAC sign: positive when, looking from p1 to p2, p3 is clockwise from p0."""
+    axis = (p2 - p1) / np.linalg.norm(p2 - p1)
+    front = (p0 - p1) - np.dot(p0 - p1, axis) * axis
+    back = (p3 - p2) - np.dot(p3 - p2, axis) * axis
+    return float(np.degrees(np.arctan2(np.dot(np.cross(axis, front), back), np.dot(front, back))))
+
+
+@pytest.mark.parametrize("dihedral", [60.0, -60.0, 135.0])
+def test_dihedral_sign_gives_the_right_enantiomer(dihedral):
+    mol = parse_zmat_text(f"O\nO 1 1.45\nH 1 0.97 2 100\nH 2 0.97 1 100 3 {dihedral}\n")
+    h2, o2, o1, h1 = (mol.atoms[i].position for i in (3, 1, 0, 2))
+    assert _signed_dihedral(h2, o2, o1, h1) == pytest.approx(dihedral)

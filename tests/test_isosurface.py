@@ -7,8 +7,9 @@ from pathlib import Path
 
 import numpy as np
 
+from moltui.elements import Molecule
 from moltui.isosurface import IsosurfaceMesh, extract_isosurfaces
-from moltui.parsers import parse_cube_data
+from moltui.parsers import CubeData, parse_cube_data
 
 
 def _write_cube(tmp_path: Path, name: str, center_x: float = 0.0) -> Path:
@@ -93,3 +94,20 @@ def test_extract_smoke(tmp_path: Path):
         cd = parse_cube_data(cube_file)
         meshes = extract_isosurfaces(cd)
         assert isinstance(meshes, list)
+
+
+def test_smooth_normals_point_radially_on_a_sphere():
+    n, spacing = 21, 0.2
+    ticks = (np.arange(n) - n // 2) * spacing
+    x, y, z = np.meshgrid(ticks, ticks, ticks, indexing="ij")
+    r = np.sqrt(x**2 + y**2 + z**2)
+    cube = CubeData(
+        molecule=Molecule(atoms=[], bonds=[]),
+        origin=np.full(3, ticks[0]),
+        axes=np.eye(3) * spacing,
+        n_points=(n, n, n),
+        data=np.exp(-(r**2)),
+    )
+    (mesh,) = extract_isosurfaces(cube, isovalue=0.3, smooth_normals=True)
+    radial = mesh.vertices / np.linalg.norm(mesh.vertices, axis=1, keepdims=True)
+    assert (mesh.normals * radial).sum(axis=1).min() > 0.999

@@ -406,3 +406,12 @@ Occup= 2.0
     mol = parse_molden_atoms(path)
     assert mol.atoms[0].element.symbol == "C"
     assert mol.atoms[1].element.symbol == "H"
+
+
+def test_uncached_evaluation_matches_and_leaves_cache_alone(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr("moltui.molden._AO_CHUNK_POINTS", 300)  # force several chunks
+    data = load_molden_data(_write_two_mo_molden(tmp_path))
+    chunked = evaluate_mo(data, 1, grid_shape=(10, 10, 10), cache_aos=False)
+    assert data._ao_cache_values is None
+    whole = evaluate_mo(data, 1, grid_shape=(10, 10, 10))
+    np.testing.assert_allclose(chunked.data, whole.data, atol=1e-6)

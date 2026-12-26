@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+from itertools import product
+
 import numpy as np
 import pytest
 
@@ -470,3 +472,66 @@ class TestGeometryPanelLabels:
         )
         panel._parent_indices = [0, 1, 0, 1, 0]
         assert panel._atom_label(2) == "1:C"
+
+
+def _brute_force_bonds(mol: Molecule, tolerance: float = 1.3):
+    """Reference: plain loops over every pair and neighbouring cell."""
+    shifts = [(0, 0, 0)]
+    if mol.lattice is not None:
+        shifts = list(product((-1, 0, 1), repeat=3))
+    found = []
+    for shift in shifts:
+        offset = np.zeros(3) if mol.lattice is None else np.array(shift) @ mol.lattice
+        for i, a in enumerate(mol.atoms):
+            for j in range(i, len(mol.atoms)):
+                b = mol.atoms[j]
+                if i == j and shift <= (0, 0, 0):
+                    continue
+                cutoff = (a.element.covalent_radius + b.element.covalent_radius) * tolerance
+                if np.linalg.norm(b.position + offset - a.position) < cutoff:
+                    found.append((i, j, shift))
+    return found
+
+
+@pytest.mark.parametrize("all_pairs_max", [0, 500])  # neighbour search, all pairs
+@pytest.mark.parametrize("periodic", [False, True])
+def test_bond_detection_matches_brute_force(monkeypatch, all_pairs_max, periodic):
+    monkeypatch.setattr("moltui.elements._ALL_PAIRS_MAX_ATOMS", all_pairs_max)
+    rng = np.random.default_rng(3)
+    lattice = np.array([[7.0, 0.0, 0.0], [1.5, 6.5, 0.0], [0.5, -1.0, 1.4]]) if periodic else None
+    symbols = rng.choice(["H", "C", "O", "Fe"], 40)
+    atoms = [Atom(get_element(s), rng.uniform(0, 6, 3)) for s in symbols]
+    atoms.append(Atom(get_element("H"), atoms[0].position.copy()))  # coincident atoms
+    mol = Molecule(atoms=atoms, bonds=[], lattice=lattice)
+
+    mol.detect_bonds_auto()
+
+    shifts = mol.bond_shifts if periodic else [(0, 0, 0)] * len(mol.bonds)
+    expected = _brute_force_bonds(mol)
+    assert len(expected) > 20
+    assert [(i, j, s) for (i, j), s in zip(mol.bonds, shifts, strict=True)] == expected
+    assert all(type(i) is int and type(j) is int for i, j in mol.bonds)
+
+
+@pytest.mark.parametrize("all_pairs_max", [0, 500])
+def test_ghost_atoms_match_brute_force(monkeypatch, all_pairs_max):
+    monkeypatch.setattr("moltui.elements._ALL_PAIRS_MAX_ATOMS", all_pairs_max)
+    rng = np.random.default_rng(5)
+    lattice = np.array([[9.0, 0.0, 0.0], [1.5, 8.5, 0.0], [0.5, -1.0, 8.0]])
+    atoms = [Atom(get_element(s), rng.random(3) @ lattice) for s in rng.choice(["C", "Fe"], 25)]
+    mol = Molecule(atoms=atoms, bonds=[], lattice=lattice)
+
+    expected = []
+    for shift in product((-1, 0, 1), repeat=3):
+        for b in atoms if shift != (0, 0, 0) else []:
+            image = b.position + np.array(shift) @ lattice
+            if any(
+                np.linalg.norm(image - a.position)
+                < (a.element.covalent_radius + b.element.covalent_radius) * 1.3
+                for a in atoms
+            ):
+                expected.append(image)
+
+    ghosts = [a.position for a in mol.with_bonded_periodic_images().atoms[len(atoms) :]]
+    assert len(expected) > 5
+    np.testing.assert_allclose(ghosts, expected)

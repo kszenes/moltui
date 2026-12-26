@@ -71,11 +71,14 @@ The **geometry** sidebar values **updates live** with the **current frame**'s ge
 <img width="1920" height="1080" alt="normal-modes2" src="https://github.com/user-attachments/assets/c13326ff-e24e-46d6-8b24-818b18bac73c" />
 
 
-### Export to PNG Format
+### Export to PNG or PDF
 
-The `e` key **exports** the current **scene** to a **PNG**.
+Press `e` to **export** the current **scene** to a **PNG** or `E` for a **PDF**. A rectangle shows exactly what will be saved.
+Use the `V` sidebar to change the orbital **opacity**, the **transparent background** or switch to a **dark style**.
 
-<img width="800" height="600" alt="benzene_hf 021" src="https://github.com/user-attachments/assets/2ca67320-9053-4b86-989f-b2abfaca8864" />
+| Preview | Result |
+|---|---|
+| ![Export preview in the terminal](https://raw.githubusercontent.com/kszenes/moltui/master/docs/images/export-preview.png) | ![Exported image](https://raw.githubusercontent.com/kszenes/moltui/master/docs/images/export-result.png) |
 
 ### Tune Visuals
 
@@ -145,6 +148,7 @@ The molecular structures can be viewed from the inputs of the following programs
 | `B` | Toggle **bonds** |
 | `b` | Toggle **periodicity** |
 | `e` | **Export** PNG |
+| `E` | **Export** PDF |
 | `v` | Toggle **style** (CPK, Licorice, VDW) |
 | `#` | Toggle **atom numbers** |
 

@@ -1,5 +1,3 @@
-import re
-import zlib
 from types import SimpleNamespace
 
 import numpy as np
@@ -20,7 +18,6 @@ from moltui.elements import Atom, Molecule, get_element
 from moltui.geometry_panel import GeometryPanel
 from moltui.image_renderer import render_scene, rotation_matrix
 from moltui.isosurface import IsosurfaceMesh
-from moltui.pdf_export import write_pdf
 from moltui.visual_panel import Slider, Toggle
 
 
@@ -249,45 +246,10 @@ async def test_export_opacity_slider_reaches_export(tmp_path, monkeypatch):
         app.query_one(MoleculeView).show_orbitals = True
         app.query_one("#slider-export-opacity", Slider).action_decrease()
         await pilot.pause()
-        await app._export_async(app._default_export_path("png"))
+        await app._export_async(app._default_export_path())
     assert (tmp_path / "water.png").exists()
     assert seen["isosurface_alpha"] == pytest.approx(0.80)
     assert seen["isosurfaces"][0].color == (255, 128, 0)
-
-
-def test_pdf_stores_image_losslessly_at_requested_size(tmp_path):
-    pixels = np.random.default_rng(0).integers(0, 256, (30, 40, 3), dtype=np.uint8)
-    path = tmp_path / "out.pdf"
-    write_pdf(path, pixels, dpi=100)
-    data = path.read_bytes()
-
-    assert b"/MediaBox [0 0 28.8000 21.6000]" in data
-    # Every cross-reference entry points at its object.
-    for number, offset in enumerate(re.findall(rb"(\d{10}) 00000 n", data), start=1):
-        assert data[int(offset) :].startswith(b"%d 0 obj" % number)
-    image = data[data.index(b"/Subtype /Image") :]
-    length = int(re.search(rb"/Length (\d+)", image).group(1))
-    start = image.index(b"stream\n") + len(b"stream\n")
-    rows = np.frombuffer(zlib.decompress(image[start : start + length]), np.uint8).reshape(30, -1)
-    assert (rows[:, 0] == 2).all()
-    decoded = np.cumsum(rows[:, 1:], axis=0, dtype=np.uint8).reshape(pixels.shape)
-    np.testing.assert_array_equal(decoded, pixels)
-
-
-@pytest.mark.asyncio
-async def test_shift_e_exports_pdf(tmp_path):
-    app = MoltuiApp(molecule=_water(), filepath=str(tmp_path / "water.xyz"))
-    out = tmp_path / "water.pdf"
-    async with app.run_test() as pilot:
-        await pilot.pause()
-        await pilot.press("E")
-        await pilot.press("enter")
-        for _ in range(100):
-            if out.exists():
-                break
-            await pilot.pause(0.05)
-    assert out.read_bytes().startswith(b"%PDF-")
-    assert not (tmp_path / "water.png").exists()
 
 
 @pytest.mark.parametrize("isosurface_alpha", [0.5, 1.0])
@@ -319,33 +281,19 @@ def test_transparent_export_matches_opaque_one_on_any_background(isosurface_alph
         np.testing.assert_allclose(composited, draw(bg_color=background), atol=2.5)
 
 
-def test_pdf_keeps_transparency_as_a_soft_mask(tmp_path):
-    pixels = np.random.default_rng(0).integers(0, 256, (30, 40, 4), dtype=np.uint8)
-    path = tmp_path / "out.pdf"
-    write_pdf(path, pixels, dpi=100)
-    color, mask = path.read_bytes().split(b"/Subtype /Image")[1:]
-    assert b"/SMask 6 0 R" in color
-    assert b"/ColorSpace /DeviceGray" in mask
-    start = mask.index(b"stream\n") + len(b"stream\n")
-    length = int(re.search(rb"/Length (\d+)", mask).group(1))
-    rows = np.frombuffer(zlib.decompress(mask[start : start + length]), np.uint8).reshape(30, -1)
-    decoded = np.cumsum(rows[:, 1:], axis=0, dtype=np.uint8)
-    np.testing.assert_array_equal(decoded, pixels[..., 3])
-
-
 @pytest.mark.asyncio
 async def test_png_is_transparent_unless_toggled_off(tmp_path):
     app = MoltuiApp(molecule=_water(), filepath=str(tmp_path / "water.xyz"))
     async with app.run_test() as pilot:
         await pilot.pause()
-        await app._export_async(app._default_export_path("png"))
+        await app._export_async(app._default_export_path())
         with Image.open(tmp_path / "water.png") as image:
             assert image.mode == "RGBA"
             assert image.getpixel((0, 0))[3] == 0
 
         app.query_one("#checkbox-transparent-export", Toggle).action_flip()
         await pilot.pause()
-        await app._export_async(app._default_export_path("png"))
+        await app._export_async(app._default_export_path())
         with Image.open(tmp_path / "water.png") as image:
             assert image.mode == "RGB"
             assert image.getpixel((0, 0)) == (255, 255, 255)
@@ -358,7 +306,7 @@ async def test_export_style_is_light_unless_dark_style_is_on(tmp_path):
     app.transparent_export = False
 
     async def export() -> tuple[tuple[int, ...], int]:
-        await app._export_async(app._default_export_path("png"))
+        await app._export_async(app._default_export_path())
         with Image.open(tmp_path / "c.png") as image:
             pixels = np.asarray(image)
         return tuple(pixels[0, 0].tolist()), int(pixels[600, 800, 0])

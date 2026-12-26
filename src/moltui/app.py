@@ -36,7 +36,6 @@ from .parsers import (
     parse_orca_hess_data,
     parse_xyz_trajectory,
 )
-from .pdf_export import write_pdf
 from .visual_panel import DEFAULT_EXPORT_OPACITY, Slider, Toggle, VisualPanel
 
 # Braille dot positions: each cell is 2 wide x 4 tall
@@ -98,7 +97,6 @@ _EXPORT_CARBON_ON_LIGHT = (80, 80, 80)
 _EXPORT_GRID_SHAPE = (120, 120, 120)
 _EXPORT_SIZE = (1600, 1200)
 _EXPORT_MARGIN = 0.08
-_EXPORT_PDF_DPI = 450
 # A distant camera with a matching field of view is effectively orthographic.
 _EXPORT_CAMERA_DISTANCE = 400.0
 
@@ -575,7 +573,6 @@ class MoltuiApp(App):
         Binding("right_square_bracket", "next_animation_step", "Frame]", show=False),
         Binding("left_square_bracket", "prev_animation_step", "[Frame", show=False),
         Binding("e", "export_png", "Export"),
-        Binding("E", "export_pdf", "PDF"),
         Binding("q", "quit", "Quit"),
         Binding("tab", "tab_forward", show=False, priority=True),
         Binding("shift+tab", "tab_backward", show=False, priority=True),
@@ -1122,12 +1119,6 @@ class MoltuiApp(App):
             geom.action_prev_tab()
 
     def action_export_png(self) -> None:
-        self._start_export("png")
-
-    def action_export_pdf(self) -> None:
-        self._start_export("pdf")
-
-    def _start_export(self, fmt: str) -> None:
         view = self.query_one(MoleculeView)
         if view.molecule is None:
             return
@@ -1141,17 +1132,17 @@ class MoltuiApp(App):
             view.export_preview = False
             view._invalidate_cache()
             if out_path is not None:
-                self.notify(f"Exporting {out_path.suffix[1:].upper()}...", timeout=2)
+                self.notify("Exporting PNG...", timeout=2)
                 self._export_task = asyncio.create_task(self._run_export(out_path))
             if was_playing:
                 self._start_playback()
 
-        self.push_screen(ExportDialog(self._default_export_path(fmt)), on_close)
+        self.push_screen(ExportDialog(self._default_export_path()), on_close)
 
-    def _default_export_path(self, fmt: str) -> Path:
+    def _default_export_path(self) -> Path:
         path = Path(self.filepath)
         mo_label = f".{self.current_mo + 1:03d}" if self.orbital_data is not None else ""
-        return path.parent / f"{path.stem}{mo_label}.{fmt}"
+        return path.parent / f"{path.stem}{mo_label}.png"
 
     async def _run_export(self, out_path: Path) -> None:
         try:
@@ -1175,7 +1166,6 @@ class MoltuiApp(App):
         return [replace(m, color=_EXPORT_LOBE_COLORS.get(m.color, m.color)) for m in shown]
 
     async def _export_async(self, out_path: Path) -> None:
-        fmt = out_path.suffix[1:].lower()
         view = self.query_one(MoleculeView)
         if view.molecule is None:
             return
@@ -1190,12 +1180,7 @@ class MoltuiApp(App):
         mo_idx = self.current_mo
         isovalue = self.isovalue
         render_kwargs = _export_render_kwargs(view)
-        export_size = _EXPORT_SIZE
-        if fmt == "pdf":
-            # Trade supersampling for resolution: same cost, but sharper in print.
-            export_size = (2400, 1800)
-            render_kwargs["ssaa"] = 2
-        fov, pan = _export_camera(view, mol, isos, show_cell, export_size)
+        fov, pan = _export_camera(view, mol, isos, show_cell, _EXPORT_SIZE)
         if not dark:
             mol = _darken_carbons(mol)
         if isos:
@@ -1203,7 +1188,7 @@ class MoltuiApp(App):
 
         pixels, _ = await asyncio.to_thread(
             render_scene,
-            *export_size,
+            *_EXPORT_SIZE,
             mol,
             rot,
             _EXPORT_CAMERA_DISTANCE,
@@ -1217,15 +1202,12 @@ class MoltuiApp(App):
             **render_kwargs,
         )
 
-        if fmt == "pdf":
-            await asyncio.to_thread(write_pdf, out_path, pixels, _EXPORT_PDF_DPI)
-        else:
-            try:
-                from PIL import Image
-            except ImportError:
-                self.notify("Pillow required: pip install Pillow", timeout=3)
-                return
-            await asyncio.to_thread(Image.fromarray(pixels).save, str(out_path))
+        try:
+            from PIL import Image
+        except ImportError:
+            self.notify("Pillow required: pip install Pillow", timeout=3)
+            return
+        await asyncio.to_thread(Image.fromarray(pixels).save, str(out_path))
         self.notify(f"Saved {escape(str(out_path))}", timeout=3)
 
     def on_unmount(self) -> None:

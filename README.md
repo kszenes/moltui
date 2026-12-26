@@ -71,9 +71,9 @@ The **geometry** sidebar values **updates live** with the **current frame**'s ge
 <img width="1920" height="1080" alt="normal-modes2" src="https://github.com/user-attachments/assets/c13326ff-e24e-46d6-8b24-818b18bac73c" />
 
 
-### Export to PNG or PDF
+### Export to PNG
 
-Press `e` to **export** the current **scene** to a **PNG** or `E` for a **PDF**. A rectangle shows exactly what will be saved.
+Press `e` to **export** the current **scene** to a **PNG**. A rectangle shows exactly what will be saved.
 Use the `V` sidebar to change the orbital **opacity**, the **transparent background** or switch to a **dark style**.
 
 | Preview | Result |
@@ -148,7 +148,6 @@ The molecular structures can be viewed from the inputs of the following programs
 | `B` | Toggle **bonds** |
 | `b` | Toggle **periodicity** |
 | `e` | **Export** PNG |
-| `E` | **Export** PDF |
 | `v` | Toggle **style** (CPK, Licorice, VDW) |
 | `#` | Toggle **atom numbers** |
 

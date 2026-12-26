@@ -124,12 +124,12 @@ struct Surface {
     return Surface(clip(position), normal, color);
 }
 @fragment fn surface_fragment(in: Surface) -> @location(0) vec4f {
-    let normal = normalize(in.normal);
-    return shade(in.color, select(normal, -normal, normal.z > 0.0));
+    // At the rims the normals can tip slightly away from the camera, unlike the surface.
+    return shade(in.color, normalize(vec3f(in.normal.xy, min(in.normal.z, -1e-4))));
 }
 
 // Blend the isosurface layers over the opaque scene, farthest first, and average the
-// samples of each pixel.
+// samples of each pixel. Colors are multiplied by their opacity until the end.
 @group(0) @binding(1) var opaque_color: texture_2d<f32>;
 @group(0) @binding(2) var opaque_depth: texture_depth_2d;
 @group(0) @binding(3) var layer_color: texture_2d_array<f32>;
@@ -138,8 +138,8 @@ struct Surface {
 @vertex fn screen_vertex(@builtin(vertex_index) index: u32) -> @builtin(position) vec4f {
     return vec4f(corner(index) * 4.0 - 1.0, 0.0, 1.0);
 }
-fn blended(at: vec2u) -> vec3f {
-    var color = textureLoad(opaque_color, at, 0).rgb;
+fn blended(at: vec2u) -> vec4f {
+    var color = textureLoad(opaque_color, at, 0);
     var farthest = textureLoad(opaque_depth, at, 0);
     var done = 0u;
     for (var step = 0u; step < scene.layers; step++) {
@@ -154,17 +154,18 @@ fn blended(at: vec2u) -> vec3f {
         }
         if (next < 0.0) { break; }
         done |= 1u << next_layer;
-        color = mix(color, textureLoad(layer_color, at, next_layer, 0).rgb, scene.opacity);
+        color = mix(color, textureLoad(layer_color, at, next_layer, 0), scene.opacity);
     }
     return color;
 }
 @fragment fn screen_fragment(@builtin(position) position: vec4f) -> @location(0) vec4f {
     let first = vec2u(position.xy) * scene.samples;
-    var total = vec3f(0.0);
+    var total = vec4f(0.0);
     for (var y = 0u; y < scene.samples; y++) {
         for (var x = 0u; x < scene.samples; x++) { total += blended(first + vec2u(x, y)); }
     }
-    return vec4f(total / f32(scene.samples * scene.samples), 1.0);
+    let opacity = total.a / f32(scene.samples * scene.samples);
+    return vec4f(total.rgb / max(total.a, 1e-6), opacity);
 }
 """
 
@@ -183,6 +184,17 @@ def _assign_layers(boxes: np.ndarray) -> np.ndarray:
         taken = set(layers[:i][overlaps].tolist())
         layers[i] = next((n for n in range(_MAX_LAYERS) if n not in taken), _MAX_LAYERS - 1)
     return layers
+
+
+def _dashes(starts: np.ndarray, ends: np.ndarray, on: int, off: int) -> list[np.ndarray]:
+    """Split lines into dashes, with lengths in pixels along the axis nearest to each line."""
+    dashes = []
+    for start, end in zip(starts, ends):
+        length = np.abs(end - start)[:2].max()
+        begin = np.arange(0, length, on + off)[:, None]
+        stop = np.minimum(begin + on, length)
+        dashes.append(start + (end - start) * np.stack([begin, stop]) / length)
+    return list(np.concatenate(dashes, axis=1))
 
 
 class GpuRenderer:
@@ -290,8 +302,10 @@ class GpuRenderer:
         cell_line_width: int,
         fov: float | None,
         isosurface_alpha: float,
+        cell_dash: tuple[int, int] | None = None,
+        transparent_bg: bool = False,
     ) -> np.ndarray:
-        """Return (height, width, 3) pixels. See `image_renderer.render_scene`."""
+        """Return (height, width, 4) pixels. See `image_renderer.render_scene`."""
         defaults = ImageRenderer(1, 1)
         w, h = width * ssaa, height * ssaa
         scale = (fov or defaults.fov) * min(w, h) / 2
@@ -328,10 +342,7 @@ class GpuRenderer:
         spheres = spheres[visible & (pixel_radii >= 0.5)]
         depths = [atoms[:, 2] - radii, atoms[:, 2] + radii]
 
-        def sticks(
-            ends: np.ndarray, first: np.ndarray, second: np.ndarray, half_widths, colors1, colors2
-        ) -> np.ndarray:
-            a, b = ends[first], ends[second]
+        def sticks(a: np.ndarray, b: np.ndarray, half_widths, colors1, colors2) -> np.ndarray:
             long_enough = np.hypot(*(b - a)[:, :2].T) >= 1.0
             keep = (a[:, 2] > _MIN_DEPTH) & (b[:, 2] > _MIN_DEPTH) & long_enough
             return np.column_stack([a, b, half_widths, colors1, colors2])[keep]
@@ -341,16 +352,19 @@ class GpuRenderer:
             i, j = np.array(molecule.bonds).T
             middle = np.maximum((atoms[i, 2] + atoms[j, 2]) / 2, _MIN_DEPTH)
             half_widths = np.maximum(1.0, bond_radius * scale / middle)
-            bonds = sticks(points, i, j, half_widths, colors[i], colors[j])
+            bonds = sticks(points[i], points[j], half_widths, colors[i], colors[j])
             shapes.append((self._bonds, bonds))
         if show_cell and lattice is not None:
             corners = to_camera(np.array(np.meshgrid(*[[0, 1]] * 3)).reshape(3, -1).T @ lattice)
             # Edges join the corners that differ in one direction.
             edges = [(i, i | 1 << n) for i in range(8) for n in range(3) if not i >> n & 1]
             i, j = np.array(edges).T
-            grey = np.full((len(i), 3), 150 / 255)
-            half_widths = np.full(len(i), cell_line_width - 0.5)
-            shapes.append((self._lines, sticks(project(corners), i, j, half_widths, grey, grey)))
+            starts, ends = project(corners)[i], project(corners)[j]
+            if cell_dash is not None and corners[:, 2].min() > _MIN_DEPTH:
+                starts, ends = _dashes(starts, ends, *cell_dash)
+            grey = np.full((len(starts), 3), 150 / 255)
+            half_widths = np.full(len(starts), cell_line_width - 0.5)
+            shapes.append((self._lines, sticks(starts, ends, half_widths, grey, grey)))
             depths.append(corners[:, 2])
 
         # Isosurfaces
@@ -425,6 +439,8 @@ class GpuRenderer:
         opaque_color = self._texture("color", (w, h, 1), "rgba8unorm")
         opaque_depth = self._texture("depth", (w, h, 1), "depth32float")
         background = tuple(float(c) for c in (*scene[8:11], 1.0))
+        if transparent_bg:
+            background = (0.0, 0.0, 0.0, 0.0)
         draw = begin(opaque_color.create_view(), opaque_depth.create_view(), background)
         for pipeline, instances in shapes:
             if len(instances):
@@ -461,4 +477,4 @@ class GpuRenderer:
         data = self._device.queue.read_texture(
             {"texture": output}, {"bytes_per_row": 4 * width}, (width, height, 1)
         )
-        return np.frombuffer(data, np.uint8).reshape(height, width, 4)[..., :3].copy()
+        return np.frombuffer(data, np.uint8).reshape(height, width, 4)

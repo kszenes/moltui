@@ -1,15 +1,20 @@
 import re
+import sys
+import warnings
 import zlib
 from base64 import b64decode
 
 import numpy as np
 import pytest
 from rich.cells import cell_len
+from textual.widgets import Header
 
 from moltui import kitty
-from moltui.app import MoleculeView, MoltuiApp
+from moltui.app import MoleculeView, MoltuiApp, _compute_mo_isosurfaces, _export_camera, run
 from moltui.elements import Atom, Molecule, get_element_by_number
+from moltui.image_renderer import rotation_matrix
 from moltui.isosurface import COLOR_POSITIVE, IsosurfaceMesh
+from moltui.molden import load_molden_data
 
 CELL = (10, 20)
 
@@ -95,6 +100,7 @@ def sent(monkeypatch) -> list[str]:
     """What the app writes to the terminal besides Textual's own output."""
     output: list[str] = []
     monkeypatch.setattr(kitty, "cell_size", lambda: CELL)
+    monkeypatch.setattr(kitty, "shared_memory", False)
     monkeypatch.setattr("moltui.app._load_gpu_renderer", lambda: None)
     monkeypatch.setattr(MoleculeView, "_write_to_terminal", lambda _, data: output.append(data))
     return output
@@ -261,3 +267,240 @@ async def test_broken_gpu_falls_back_to_the_cpu(sent, gpu):
         await _until(pilot, lambda: sent)
         assert _images(sent[0])[0].max() > 100
         assert app.query_one(MoleculeView)._gpu is None
+
+
+def _shown_renderer(app: MoltuiApp) -> str:
+    """The text in the right corner of the header."""
+    header = app.query_one(Header)
+    corner = app.query_one("#renderer")
+    assert corner.region.right == header.region.right and corner.region.height == 1
+    return corner.render_line(0).text.strip()
+
+
+@pytest.mark.asyncio
+async def test_header_names_the_renderer_in_use(sent, gpu, monkeypatch):
+    app = MoltuiApp(_molecule(), use_kitty=True)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _until(pilot, lambda: _shown_renderer(app) == "kitty (GPU)")
+        gpu.broken = True
+        app.action_rotate_left()
+        await _until(pilot, lambda: _shown_renderer(app) == "kitty (CPU)")
+        monkeypatch.setattr(kitty, "cell_size", lambda: None)  # images became impossible
+        app.action_rotate_left()
+        await _until(pilot, lambda: _shown_renderer(app) == "braille")
+
+
+@pytest.mark.asyncio
+async def test_header_names_braille():
+    app = MoltuiApp(_molecule())
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        assert _shown_renderer(app) == "braille"
+
+
+@pytest.mark.asyncio
+async def test_key_switches_between_kitty_and_braille(sent, gpu):
+    app = MoltuiApp(_molecule(), use_kitty=True)
+    async with app.run_test(size=(100, 30)) as pilot:
+        view = app.query_one(MoleculeView)
+
+        def text() -> str:
+            return "".join(view.render_line(y).text for y in range(view.size.height))
+
+        await _until(pilot, lambda: _shown_renderer(app) == "kitty (GPU)")
+        sent.clear()
+        await pilot.press("R")
+        await _until(pilot, lambda: _shown_renderer(app) == "braille")
+        assert "\U0010eeee" not in text()
+        assert [keys["a"] for keys, _ in _commands("".join(sent))] == ["d"]  # image removed
+        assert not app.has_class("-kitty")
+
+        sent.clear()
+        await pilot.press("R")
+        await _until(pilot, lambda: _shown_renderer(app) == "kitty (GPU)")
+        assert "\U0010eeee" in text()
+        assert len(_images("".join(sent))) == 1
+        assert app.has_class("-kitty")
+
+
+@pytest.mark.asyncio
+async def test_switching_to_braille_drops_a_pending_sharp_image(sent):
+    app = MoltuiApp(_molecule(), use_kitty=True)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _until(pilot, lambda: sent)
+        await pilot.press("l", "R")
+        await _until(pilot, lambda: _shown_renderer(app) == "braille")
+        sent.clear()
+        await pilot.pause(0.5)
+        assert sent == []
+
+
+@pytest.mark.asyncio
+async def test_started_in_braille_the_key_turns_images_on(sent, gpu):
+    app = MoltuiApp(_molecule(), kitty_available=True)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        assert _shown_renderer(app) == "braille" and sent == []
+        await pilot.press("R")
+        await _until(pilot, lambda: _shown_renderer(app) == "kitty (GPU)")
+
+
+@pytest.mark.asyncio
+async def test_no_switch_where_images_are_impossible(sent):
+    app = MoltuiApp(_molecule())
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.press("R")
+        await pilot.pause()
+        assert _shown_renderer(app) == "braille" and sent == []
+        assert "R" not in app.screen.active_bindings
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_false_matmul_warnings_are_hidden_on_macos(tmp_path, monkeypatch, platform):
+    # NumPy < 2.3 warns about correct matrix products on Apple M4 chips.
+    path = tmp_path / "mol.xyz"
+    path.write_text("1\n\nC 0 0 0\n")
+
+    def run_app(self) -> None:
+        warnings.warn("divide by zero encountered in matmul", RuntimeWarning)
+        warnings.warn("divide by zero encountered in divide", RuntimeWarning)
+
+    monkeypatch.setattr(MoltuiApp, "run", run_app)
+    monkeypatch.setattr(sys, "argv", ["moltui", "--renderer", "braille", str(path)])
+    monkeypatch.setattr(sys, "platform", platform)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        run()
+    messages = [str(warning.message) for warning in caught]
+    hidden = [] if platform == "darwin" else ["divide by zero encountered in matmul"]
+    assert messages == [*hidden, "divide by zero encountered in divide"]
+
+
+def test_image_in_shared_memory(monkeypatch):
+    shared_memory = pytest.importorskip("multiprocessing.shared_memory")
+    pytest.importorskip("_posixshmem")
+    monkeypatch.setattr(kitty, "shared_memory", True)
+    pixels = np.random.default_rng(0).integers(0, 256, (70, 90, 4), dtype=np.uint8)
+    (keys, payload), (placement, _) = _commands(kitty.show_image(pixels, 9, 4))
+    assert (keys["t"], keys["f"], keys["s"], keys["v"]) == ("s", "32", "90", "70")
+    assert "o" not in keys and placement["U"] == "1"
+    # The terminal's part: read it, then remove it.
+    memory = shared_memory.SharedMemory(b64decode(payload).decode().lstrip("/"))
+    np.testing.assert_array_equal(np.frombuffer(memory.buf, np.uint8, 25200), pixels.ravel())
+    memory.close()
+    memory.unlink()
+
+
+@pytest.mark.asyncio
+async def test_view_glides_to_where_the_keys_point(sent, gpu, monkeypatch):
+    app = MoltuiApp(_molecule(), use_kitty=True)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _until(pilot, lambda: gpu.frames)
+        monkeypatch.setattr(kitty, "shared_memory", True)
+        monkeypatch.setattr(kitty, "show_image", lambda *_: "")
+        view = app.query_one(MoleculeView)
+        start, distance = view.rot_matrix, view.camera_distance
+        angles = []
+        redraw = view._draw_image
+
+        def record(*args):
+            turned = view.rot_matrix @ start.T
+            angles.append(np.arctan2(turned[0, 2], turned[0, 0]))
+            redraw(*args)
+
+        monkeypatch.setattr(view, "_draw_image", record)
+        await pilot.press("l", "l")
+        await _until(pilot, lambda: view._glide_timer is None)
+        assert len(angles) > 4 and np.diff(angles).max() < 0.1  # no jumps
+        assert (np.diff(angles) >= 0).all()
+        np.testing.assert_allclose(view.rot_matrix, rotation_matrix(0, 0.2, 0) @ start, atol=1e-9)
+
+        # Zooming in and out again ends where it began, also for the export's framing.
+        await pilot.press("K")
+        await _until(pilot, lambda: view._glide_timer is None)
+        assert view.camera_distance == pytest.approx(distance - 0.5)
+        await pilot.press("J")
+        await _until(pilot, lambda: view._glide_timer is None)
+        fitted = _export_camera(view, view.molecule, None, False, (400, 300))
+        view.camera_distance = view.fit_distance
+        assert _export_camera(view, view.molecule, None, False, (400, 300)) == fitted
+
+        await pilot.press("l", "r")  # reset stops the motion
+        assert view._glide_timer is None
+        np.testing.assert_allclose(view.rot_matrix, rotation_matrix(0.2, 0.5, 0.0))
+
+
+@pytest.mark.asyncio
+async def test_slow_images_do_not_glide(sent):
+    app = MoltuiApp(_molecule(), use_kitty=True)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.pause()
+        view = app.query_one(MoleculeView)
+        start = view.rot_matrix
+        app.action_rotate_right()
+        np.testing.assert_allclose(view.rot_matrix, rotation_matrix(0, 0.1, 0) @ start)
+
+
+_H2_MOLDEN = """[Molden Format]
+[Atoms] AU
+H 1 1 0.0 0.0 0.0
+H 2 1 0.0 0.0 1.4
+[GTO]
+1 0
+s 1 1.0
+1.24 1.0
+
+2 0
+s 1 1.0
+1.24 1.0
+
+[MO]
+Ene= -0.5
+Spin= Alpha
+Occup= 2.0
+1 0.7071
+2 0.7071
+Ene= 0.3
+Spin= Alpha
+Occup= 0.0
+1  0.7071
+2 -0.7071
+"""
+
+
+def _triangles(app: MoltuiApp) -> int:
+    return sum(len(mesh.faces) for mesh in app.query_one(MoleculeView).isosurfaces)
+
+
+@pytest.mark.asyncio
+async def test_images_get_finer_orbitals(sent, tmp_path):
+    path = tmp_path / "h2.molden"
+    path.write_text(_H2_MOLDEN)
+    data = load_molden_data(path)
+    coarse = [
+        sum(len(mesh.faces) for mesh in _compute_mo_isosurfaces(data, mo, 0.05)) for mo in (0, 1)
+    ]
+    app = MoltuiApp(data.molecule, str(path), orbital_data=data, use_kitty=True)
+    async with app.run_test(size=(100, 30)) as pilot:
+        app.action_next_mo()
+        # The rough version is never shown on the way.
+        await _until(pilot, lambda: _triangles(app) > 0)
+        assert _triangles(app) > 3 * coarse[1]
+
+        # Braille can't show the difference, so it keeps the quick version.
+        app.action_toggle_renderer()
+        await _until(pilot, lambda: _triangles(app) == coarse[1])
+        app.action_toggle_renderer()
+        await _until(pilot, lambda: _triangles(app) > 3 * coarse[1])
+
+
+def test_first_image_has_a_fine_orbital(monkeypatch, tmp_path):
+    path = tmp_path / "h2.molden"
+    path.write_text(_H2_MOLDEN)
+    shown = {}
+    monkeypatch.setattr("sys.argv", ["moltui", str(path), "--renderer", "kitty"])
+    monkeypatch.setattr("moltui.app.kitty.is_supported", lambda: True)
+    monkeypatch.setattr(MoltuiApp, "run", lambda self: shown.update(meshes=self._isosurfaces))
+    run()
+    coarse = _compute_mo_isosurfaces(load_molden_data(path), 0, 0.05)
+    assert len(shown["meshes"][0].faces) > 3 * len(coarse[0].faces)

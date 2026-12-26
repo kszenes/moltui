@@ -13,6 +13,7 @@ import sys
 import time
 import zlib
 from base64 import b64encode
+from contextlib import suppress
 
 import numpy as np
 from rich.color import Color
@@ -25,6 +26,10 @@ _IMAGE_COLOR = Color.from_rgb(_IMAGE_ID >> 16, _IMAGE_ID >> 8 & 0xFF, _IMAGE_ID 
 _PLACEHOLDER = "\U0010eeee"
 _CHUNK_SIZE = 4096
 _QUERY_TIMEOUT = 1.0
+
+# Whether images can be passed in shared memory, which is several times faster than
+# through the terminal's input. `is_supported` finds out: it fails over ssh, for example.
+shared_memory = False
 
 # Combining characters that stand for the numbers 0, 1, 2, ... in a placeholder cell,
 # from kitty's rowcolumn-diacritics.txt.
@@ -53,26 +58,20 @@ def _supports_placeholders(reply: str) -> bool:
     return "ghostty" in reply.lower()
 
 
-def is_supported() -> bool:
-    """Ask the terminal whether it can show images. Call before Textual takes it over."""
-    try:
-        import termios
-        import tty
-        from select import select
-    except ImportError:  # Windows
-        return False
-    if sys.__stdin__ is None or sys.__stderr__ is None:
-        return False
-    if not (sys.__stdin__.isatty() and sys.__stderr__.isatty()) or cell_size() is None:
-        return False
+def _ask_terminal(query: str) -> str:
+    """Send a query and return the reply."""
+    import termios
+    import tty
+    from select import select
 
+    assert sys.__stdin__ is not None and sys.__stderr__ is not None
     fd = sys.__stdin__.fileno()
     saved = termios.tcgetattr(fd)
     reply = b""
     try:
         tty.setcbreak(fd)
         # Every terminal answers the second query, so its reply marks the end.
-        sys.__stderr__.write("\x1b[>q\x1b[c")
+        sys.__stderr__.write(f"{query}\x1b[c")
         sys.__stderr__.flush()
         deadline = time.monotonic() + _QUERY_TIMEOUT
         while not re.search(rb"\x1b\[\?[\d;]*c", reply):
@@ -81,7 +80,44 @@ def is_supported() -> bool:
             reply += os.read(fd, 1024)
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
-    return _supports_placeholders(reply.decode(errors="replace"))
+    return reply.decode(errors="replace")
+
+
+def is_supported() -> bool:
+    """Ask the terminal whether it can show images. Call before Textual takes it over."""
+    global shared_memory
+    if sys.__stdin__ is None or sys.__stderr__ is None:
+        return False
+    if not (sys.__stdin__.isatty() and sys.__stderr__.isatty()) or cell_size() is None:
+        return False
+    if not _supports_placeholders(_ask_terminal("\x1b[>q")):
+        return False
+
+    name = _share(np.zeros(3, dtype=np.uint8))
+    query = f"\x1b_Gi=31,s=1,v=1,a=q,t=s,f=24;{b64encode(name.encode()).decode()}\x1b\\"
+    shared_memory = "i=31;OK" in _ask_terminal(query)
+    with suppress(FileNotFoundError):  # the terminal removes it once it has read it
+        _unshare(name)
+    return True
+
+
+def _share(data: np.ndarray) -> str:
+    """Copy `data` to shared memory for the terminal, which removes it after reading."""
+    from multiprocessing import resource_tracker
+    from multiprocessing.shared_memory import SharedMemory
+
+    memory = SharedMemory(create=True, size=data.nbytes)
+    np.frombuffer(memory.buf, np.uint8, data.nbytes)[:] = data.reshape(-1)
+    memory.close()
+    # Otherwise Python would remove it too, and complain that it is gone.
+    resource_tracker.unregister(memory._name, "shared_memory")  # type: ignore[attr-defined]
+    return memory._name  # type: ignore[attr-defined]
+
+
+def _unshare(name: str) -> None:
+    from _posixshmem import shm_unlink
+
+    shm_unlink(name)
 
 
 def cell_size() -> tuple[int, int] | None:
@@ -102,10 +138,15 @@ def cell_size() -> tuple[int, int] | None:
 
 
 def show_image(pixels: np.ndarray, cols: int, rows: int) -> str:
-    """Escape codes that make the placeholder cells show `pixels` (height, width, 3)."""
-    height, width = pixels.shape[:2]
-    data = b64encode(zlib.compress(pixels.tobytes(), 1)).decode()
-    keys = f"a=t,q=2,i={_IMAGE_ID},f=24,o=z,s={width},v={height},"
+    """Escape codes that make the placeholder cells show `pixels`: (height, width, 3 or 4)."""
+    height, width, channels = pixels.shape
+    keys = f"a=t,q=2,i={_IMAGE_ID},f={8 * channels},s={width},v={height},"
+    if shared_memory:
+        data = b64encode(_share(pixels).encode()).decode()
+        keys += "t=s,"
+    else:
+        data = b64encode(zlib.compress(pixels.tobytes(), 1)).decode()
+        keys += "o=z,"
     codes = []
     for start in range(0, len(data), _CHUNK_SIZE):
         more = int(start + _CHUNK_SIZE < len(data))

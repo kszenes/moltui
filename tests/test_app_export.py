@@ -21,6 +21,11 @@ from moltui.isosurface import IsosurfaceMesh
 from moltui.visual_panel import Slider, Toggle
 
 
+@pytest.fixture(autouse=True)
+def no_gpu(monkeypatch):
+    monkeypatch.setattr("moltui.app._load_gpu_renderer", lambda: None)
+
+
 def test_export_render_kwargs_use_view_lighting_and_geometry_settings():
     view = SimpleNamespace(
         licorice=True,
@@ -226,6 +231,20 @@ def test_transparent_lobes_blend_by_depth_without_seams():
     np.testing.assert_allclose(pixels[50, 50], [228, 6, 6], atol=2)
 
 
+def test_surface_normals_tipped_away_from_the_viewer_stay_dark():
+    # At the rim of a lobe the interpolated normals can point slightly away from the viewer.
+    # This one is on the side away from the light, so it must not be lit.
+    quad = _quad(0.0, (200, 200, 200))
+    toward_viewer = quad.normals[0]
+    light = np.array([0.4, 0.7, 0.0])
+    quad.normals[:] = -light / np.linalg.norm(light) - 0.1 * toward_viewer
+    atom = Molecule(atoms=[Atom(get_element("H"), np.array([0.0, 0.0, -2.0]))], bonds=[])
+    pixels, _ = render_scene(
+        60, 60, atom, np.eye(3), 6.0, isosurfaces=[quad], ambient=0.2, diffuse=0.8, atom_scale=0.01
+    )
+    assert 30 < pixels.max() <= 0.2 * 200 + 1
+
+
 @pytest.mark.asyncio
 async def test_export_opacity_slider_reaches_export(tmp_path, monkeypatch):
     seen = {}
@@ -321,6 +340,34 @@ async def test_export_style_is_light_unless_dark_style_is_on(tmp_path):
     assert light_bg == (255, 255, 255)
     assert dark_bg == (0, 0, 0)
     assert light_carbon < dark_carbon
+
+
+@pytest.mark.asyncio
+async def test_export_is_drawn_on_the_gpu_or_else_on_the_cpu(tmp_path, monkeypatch):
+    class FakeGpu:
+        works = True
+
+        def render(self, width, height, *args, ssaa, transparent_bg, **options):
+            if not self.works:
+                raise RuntimeError("out of memory")
+            assert (ssaa, options["cell_dash"]) == (3, (5, 3))
+            return np.full((height, width, 4), 77, dtype=np.uint8)
+
+    gpu = FakeGpu()
+    monkeypatch.setattr("moltui.app._load_gpu_renderer", lambda: gpu)
+    app = MoltuiApp(molecule=_water(), filepath=str(tmp_path / "water.xyz"))
+
+    async def export() -> tuple[str, tuple[int, ...]]:
+        await app._export_async(tmp_path / "water.png")
+        with Image.open(tmp_path / "water.png") as image:
+            return image.mode, image.getpixel((0, 0))
+
+    async with app.run_test():
+        assert await export() == ("RGBA", (77, 77, 77, 77))
+        app.transparent_export = False
+        assert await export() == ("RGB", (77, 77, 77))
+        gpu.works = False
+        assert await export() == ("RGB", (255, 255, 255))
 
 
 @pytest.fixture

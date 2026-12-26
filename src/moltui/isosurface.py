@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import numpy as np
@@ -37,7 +38,8 @@ def extract_isosurfaces(
     if smooth_normals:
         # Cubic interpolation of the field gradient removes the shading bands that
         # marching cubes' per-voxel normals leave at high resolution.
-        gradient = [spline_filter(g, order=3) for g in np.gradient(data)]
+        with ThreadPoolExecutor(3) as pool:
+            gradient = list(pool.map(lambda g: spline_filter(g, order=3), np.gradient(data)))
 
     meshes = []
     for level, color in [(isovalue, COLOR_POSITIVE), (-isovalue, COLOR_NEGATIVE)]:

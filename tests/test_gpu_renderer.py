@@ -71,6 +71,8 @@ def _d_orbital():
         {"licorice": True, "bond_radius": 0.15, "highlighted_atoms": {1}},
         {"vdw": True, "pan": (0.4, -0.3), "bg_color": (255, 255, 255)},
         {"lattice": np.array([[3.0, 0.0, 0.0], [0.5, 3.0, 0.0], [0.0, 0.4, 3.0]])},
+        # With wider lines, the CPU's dashes differ between the rows of pixels.
+        {"lattice": np.diag([3.0, 3.5, 3.2]), "cell_dash": (40, 30), "cell_line_width": 1},
         {"orbital": True},
         {"orbital": True, "isosurface_alpha": 0.4, "bg_color": (255, 255, 255)},
         {"orbital": True, "isosurface_alpha": 1.0, "ssaa": 1},
@@ -88,6 +90,8 @@ def test_gpu_draws_the_same_picture_as_the_cpu(gpu, options):
     view = (400, 300, molecule, rotation_matrix(1.1, 0.5, 0.2), distance)
     expected, hit = render_scene(*view, **options)
     actual = gpu.render(*view, **options)
+    assert (actual[..., 3] == 255).all()
+    actual = actual[..., :3]
     assert actual.shape == expected.shape
     # Outlines may be off by a fraction of a pixel, so compare the averages of small blocks.
     blocks = [image.reshape(75, 4, 100, 4, 3).mean(axis=(1, 3)) for image in (expected, actual)]
@@ -95,6 +99,24 @@ def test_gpu_draws_the_same_picture_as_the_cpu(gpu, options):
     assert drawn.sum() > 200
     different = np.abs(blocks[0] - blocks[1]).max(axis=2) > 24
     assert different.sum() <= 0.01 * drawn.sum()
+
+
+@pytest.mark.parametrize("opacity", [0.4, 1.0])
+def test_transparent_background_matches_the_cpu(gpu, opacity):
+    options = {**SCENE, "isosurfaces": _d_orbital(), "isosurface_alpha": opacity}
+    view = (400, 300, _molecule(), rotation_matrix(1.1, 0.5, 0.2), 6.0)
+    images = [
+        render_scene(*view, **options, transparent_bg=True)[0],
+        gpu.render(*view, **options, transparent_bg=True),
+    ]
+    assert (images[1][0, 0] == 0).all()
+    alphas = [image[..., 3].astype(int) for image in images]
+    assert 0.05 < (alphas[0] > 0).mean() < 0.95
+    # Compare over white, in small blocks, as outlines may be off by a fraction of a pixel.
+    over_white = [255 + (image[..., :3] - 255.0) * (image[..., 3:] / 255.0) for image in images]
+    for a, b in (over_white, [alpha[..., None] for alpha in alphas]):
+        a, b = (x.reshape(75, 4, 100, 4, -1).mean(axis=(1, 3)) for x in (a, b))
+        assert (np.abs(a - b).max(axis=2) > 24).mean() < 0.01
 
 
 def test_overlapping_lobes_get_different_layers():

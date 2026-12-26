@@ -150,6 +150,7 @@ The molecular structures can be viewed from the inputs of the following programs
 | `e` | **Export** PNG |
 | `v` | Toggle **style** (CPK, Licorice, VDW) |
 | `#` | Toggle **atom numbers** |
+| `R` | Switch between **images and braille** (kitty and Ghostty terminals) |
 
 ### Panels
 

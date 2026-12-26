@@ -554,16 +554,12 @@ class ImageRenderer:
         inx = w0_f * n0[fi_f, 0] + w1_f * n1[fi_f, 0] + w2_f * n2[fi_f, 0]
         iny = w0_f * n0[fi_f, 1] + w1_f * n1[fi_f, 1] + w2_f * n2[fi_f, 1]
         inz = w0_f * n0[fi_f, 2] + w1_f * n1[fi_f, 2] + w2_f * n2[fi_f, 2]
-        in_len = np.sqrt(inx * inx + iny * iny + inz * inz) + 1e-10
+        # At the rims they can tip slightly away from the camera, unlike the surface.
+        inz = np.minimum(inz, -1e-4)
+        in_len = np.sqrt(inx * inx + iny * iny + inz * inz)
         inx /= in_len
         iny /= in_len
         inz /= in_len
-
-        # Flip normals facing away from camera
-        flip = inz > 0
-        inx = np.where(flip, -inx, inx)
-        iny = np.where(flip, -iny, iny)
-        inz = np.where(flip, -inz, inz)
 
         # Blinn-Phong lighting
         n_dot_l = np.maximum(

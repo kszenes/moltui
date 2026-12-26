@@ -3,9 +3,16 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 
 from moltui.gto import eval_gto, parse_molden
-from moltui.molden import evaluate_mo, load_molden_data, parse_molden_atoms
+from moltui.molden import (
+    _evaluate_gtos,
+    evaluate_mo,
+    evaluate_mo_finely,
+    load_molden_data,
+    parse_molden_atoms,
+)
 
 
 def _write_molden(tmp_path: Path, contents: str) -> Path:
@@ -408,10 +415,44 @@ Occup= 2.0
     assert mol.atoms[1].element.symbol == "H"
 
 
-def test_uncached_evaluation_matches_and_leaves_cache_alone(tmp_path: Path, monkeypatch) -> None:
+def _grid_points(cube) -> np.ndarray:
+    index = np.indices(cube.n_points).reshape(3, -1).T
+    return cube.origin + index @ cube.axes
+
+
+def test_direct_mo_evaluation_matches_the_ao_matrix(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr("moltui.molden._AO_CHUNK_POINTS", 300)  # force several chunks
     data = load_molden_data(_write_two_mo_molden(tmp_path))
-    chunked = evaluate_mo(data, 1, grid_shape=(10, 10, 10), cache_aos=False)
-    assert data._ao_cache_values is None
-    whole = evaluate_mo(data, 1, grid_shape=(10, 10, 10))
-    np.testing.assert_allclose(chunked.data, whole.data, atol=1e-6)
+    cube = evaluate_mo(data, 1, grid_shape=(10, 10, 10))
+    mo_vec = data._basis.mo_coefficients[:, 1].astype(np.float32)
+    direct = _evaluate_gtos(data, _grid_points(cube), mo_vec)
+    np.testing.assert_allclose(direct, cube.data.ravel(), atol=1e-6)
+
+
+@pytest.mark.parametrize("points", [400_000, 5_000])
+def test_fine_grid_covers_the_isosurface_closely(tmp_path: Path, monkeypatch, points) -> None:
+    monkeypatch.setattr("moltui.molden._FINE_GRID_POINTS", points)
+    data = load_molden_data(_write_two_mo_molden(tmp_path))
+    coarse = evaluate_mo(data, 1)
+    fine = evaluate_mo_finely(data, 1, isovalue=0.05)
+    coarse_step, fine_step = np.diag(coarse.axes), np.diag(fine.axes)
+    assert (fine_step < coarse_step).all()
+
+    # Every lobe is inside the smaller grid.
+    inside = np.argwhere(np.abs(coarse.data) > 0.05) * coarse_step + coarse.origin
+    end = fine.origin + fine_step * (np.array(fine.n_points) - 1)
+    assert (inside > fine.origin).all() and (inside < end).all()
+
+    # The orbital is exact around the isosurface, and nowhere on the wrong side of it.
+    mo_vec = data._basis.mo_coefficients[:, 1].astype(np.float32)
+    exact = _evaluate_gtos(data, _grid_points(fine), mo_vec).reshape(fine.n_points)
+    around = (np.abs(exact) > 0.045) & (np.abs(exact) < 0.055)
+    assert around.sum() > 100
+    np.testing.assert_allclose(fine.data[around], exact[around], atol=1e-6)
+    for sign in (1, -1):
+        np.testing.assert_array_equal(sign * fine.data > 0.05, sign * exact > 0.05)
+
+
+def test_fine_grid_without_any_isosurface(tmp_path: Path) -> None:
+    data = load_molden_data(_write_two_mo_molden(tmp_path))
+    assert evaluate_mo_finely(data, 0, isovalue=50.0).n_points == (60, 60, 60)

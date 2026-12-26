@@ -20,10 +20,11 @@ from textual.containers import Horizontal
 from textual.css.query import NoMatches
 from textual.events import Key
 from textual.markup import escape
+from textual.reactive import var
 from textual.strip import Strip
 from textual.timer import Timer
 from textual.widget import Widget
-from textual.widgets import DataTable, Footer, Header, RadioSet, TabbedContent
+from textual.widgets import DataTable, Footer, Header, Label, RadioSet, TabbedContent
 
 from . import kitty
 from .elements import Molecule
@@ -98,7 +99,6 @@ _VIEW_LIGHTING = {"ambient": 0.50, "diffuse": 0.60, "specular": 0.40, "shininess
 _EXPORT_LIGHTING = {"ambient": 0.31, "diffuse": 0.72, "specular": 0.75, "shininess": 250.0}
 _EXPORT_LOBE_COLORS = {COLOR_POSITIVE: (255, 128, 0), COLOR_NEGATIVE: (5, 97, 171)}
 _EXPORT_CARBON_ON_LIGHT = (80, 80, 80)
-_EXPORT_GRID_SHAPE = (120, 120, 120)
 _EXPORT_SIZE = (1600, 1200)
 _EXPORT_MARGIN = 0.08
 # A distant camera with a matching field of view is effectively orthographic.
@@ -109,6 +109,9 @@ _EXPORT_CAMERA_DISTANCE = 400.0
 _DRAFT_PIXELS = 500_000
 _SHARP_PIXELS = 2_500_000
 _SHARP_DELAY = 0.15
+# With fast images, the view glides after the keys instead of jumping from step to step.
+_GLIDE_INTERVAL = 1 / 60
+_GLIDE_TIME = 0.06  # seconds to cover about two thirds of the way
 
 
 def _export_render_kwargs(view: "MoleculeView") -> ExportRenderKwargs:
@@ -145,7 +148,9 @@ def _export_camera(
     The scene is fitted to the image, unless the user zoomed or panned: then the
     framing they chose is kept.
     """
-    if view.camera_distance != view.fit_distance or view.pan_x or view.pan_y:
+    # Not exact: moving there and back in small steps leaves rounding errors.
+    framing = (view.camera_distance, view.pan_x, view.pan_y)
+    if not np.allclose(framing, (view.fit_distance, 0.0, 0.0), atol=1e-6):
         zoom = 1.5 / view.camera_distance
         return zoom * _EXPORT_CAMERA_DISTANCE, (view.pan_x, view.pan_y)
 
@@ -226,6 +231,15 @@ def _compute_mo_isosurfaces(
     return extract_isosurfaces(cube_data, isovalue=isovalue, smooth_normals=True)
 
 
+def _compute_fine_mo_isosurfaces(
+    orbital_data: OrbitalData, mo_idx: int, isovalue: float
+) -> list[IsosurfaceMesh]:
+    from .molden import evaluate_mo_finely
+
+    cube_data = evaluate_mo_finely(orbital_data, mo_idx, isovalue)
+    return extract_isosurfaces(cube_data, isovalue=isovalue, smooth_normals=True)
+
+
 def _compute_parent_indices(base: Molecule, augmented: Molecule) -> list[int]:
     """Map each augmented atom back to its originating in-cell atom index."""
     if base.lattice is None:
@@ -288,10 +302,26 @@ def _load_gpu_renderer() -> GpuRenderer | None:
         return None
 
 
+def _draw_export(mol: Molecule, rot: np.ndarray, transparent: bool, **options) -> np.ndarray:
+    """Draw an export on the GPU if possible, else on the CPU."""
+    view = (*_EXPORT_SIZE, mol, rot, _EXPORT_CAMERA_DISTANCE)
+    gpu = _load_gpu_renderer()  # its own, as the live view may be drawing at the same time
+    if gpu is not None:
+        try:
+            pixels = gpu.render(
+                *view, highlighted_atoms=None, transparent_bg=transparent, **options
+            )
+            return pixels if transparent else pixels[..., :3]
+        except Exception:  # e.g. out of GPU memory
+            pass
+    return render_scene(*view, transparent_bg=transparent, **options)[0]
+
+
 class MoleculeView(Widget):
     """3D molecule renderer: an image where the terminal supports it, else braille."""
 
     can_focus = True
+    renderer = var("braille")  # what drew the last frame
 
     def __init__(self, use_kitty: bool = False) -> None:
         super().__init__()
@@ -327,15 +357,30 @@ class MoleculeView(Widget):
         self._sharp_timer: Timer | None = None
         self._sharp_task: asyncio.Task[None] | None = None
         self._image_version = 0
+        self._pending_motion = np.zeros(6)  # rotation angles, pan and zoom still to be shown
+        self._glide_timer: Timer | None = None
+        self._glided_at = 0.0
         self._image_layout: tuple | None = None  # what the cells around the image show
         self._gpu: GpuRenderer | None = None
         self._gpu_task: asyncio.Task[None] | None = None
 
     def on_mount(self) -> None:
+        # The terminal drops the image and the text while the app is suspended.
+        self.app.app_resume_signal.subscribe(self, lambda _: self._repaint())
         if self.use_kitty:
-            # The terminal drops the image and the text while the app is suspended.
-            self.app.app_resume_signal.subscribe(self, lambda _: self._repaint())
             self._gpu_task = asyncio.create_task(self._start_gpu())
+
+    def set_use_kitty(self, use_kitty: bool) -> None:
+        self.stop_moving()
+        if self._sharp_timer is not None:
+            self._sharp_timer.stop()
+        self._image_version += 1  # drops a sharp image that is still being drawn
+        if self.use_kitty:
+            self._write_to_terminal(kitty.delete_image())
+        self.use_kitty = use_kitty
+        if use_kitty and self._gpu_task is None:
+            self._gpu_task = asyncio.create_task(self._start_gpu())
+        self._repaint()
 
     async def _start_gpu(self) -> None:
         self._gpu = await asyncio.to_thread(_load_gpu_renderer)
@@ -365,6 +410,54 @@ class MoleculeView(Widget):
         max_pan = self.molecule.radius() * 0.5
         self.pan_x = max(-max_pan, min(max_pan, self.pan_x))
         self.pan_y = max(-max_pan, min(max_pan, self.pan_y))
+
+    def move(
+        self,
+        rotate: tuple[float, float, float] = (0.0, 0.0, 0.0),
+        pan: tuple[float, float] = (0.0, 0.0),
+        zoom: float = 0.0,
+    ) -> None:
+        """Rotate by angles, pan and change the camera distance, gliding if possible."""
+        motion = np.array([*rotate, *pan, zoom])
+        if not (self.use_kitty and self._gpu is not None and kitty.shared_memory):
+            self._apply_motion(motion)
+            self._invalidate_cache()
+            return
+        self._pending_motion += motion
+        if self._glide_timer is None:
+            self._glided_at = time.monotonic() - _GLIDE_INTERVAL
+            self._glide_timer = self.set_interval(_GLIDE_INTERVAL, self._glide)
+            self._glide()
+
+    def stop_moving(self) -> None:
+        self._pending_motion[:] = 0.0
+        if self._glide_timer is not None:
+            self._glide_timer.stop()
+            self._glide_timer = None
+
+    def _glide(self) -> None:
+        now = time.monotonic()
+        share = 1.0 - np.exp((self._glided_at - now) / _GLIDE_TIME)
+        self._glided_at = now
+        motion = self._pending_motion * share
+        if np.abs(self._pending_motion).max() < 0.002:  # radians or Angstrom: not visible
+            motion = self._pending_motion.copy()
+            self.stop_moving()
+        else:
+            self._pending_motion -= motion
+        self._apply_motion(motion)
+        self._invalidate_cache()
+
+    def _apply_motion(self, motion: np.ndarray) -> None:
+        rx, ry, rz, pan_x, pan_y, zoom = (float(value) for value in motion)
+        if rx or ry or rz:
+            self.rot_matrix = rotation_matrix(rx, ry, rz) @ self.rot_matrix
+        if pan_x or pan_y:
+            self.pan_x += pan_x
+            self.pan_y += pan_y
+            self._clamp_pan()
+        if zoom:
+            self.camera_distance = max(1.0, self.camera_distance + zoom)
 
     def _repaint(self) -> None:
         self._cached_size = (0, 0)
@@ -515,6 +608,7 @@ class MoleculeView(Widget):
         if image_cell is not None:
             area = frame or (0, 0, cols, rows)
             self._draw_image(mol, scene, size, area)
+            self.renderer = "kitty (CPU)" if self._gpu is None else "kitty (GPU)"
             layout = (cols, rows, area, label_cells, bg_style)
             if layout != self._image_layout:
                 self._image_layout = layout
@@ -522,6 +616,7 @@ class MoleculeView(Widget):
             return
 
         self._image_layout = None
+        self.renderer = "braille"
         pixels, hit = render_scene(
             *size,
             mol,
@@ -694,6 +789,15 @@ class MoltuiApp(App):
     MoleculeView {
         width: 1fr;
     }
+    /* The renderer's name takes the place of the clock. */
+    HeaderClockSpace {
+        display: none;
+    }
+    #renderer {
+        dock: right;
+        padding: 0 1;
+        color: $text-muted;
+    }
     /* Dimming would change the cell colors that say which image to show. */
     .-kitty CommandPalette {
         background: transparent;
@@ -719,6 +823,7 @@ class MoltuiApp(App):
         Binding("number_sign", "toggle_atom_numbers", "#Nums"),
         Binding("o", "toggle_orbitals", "Orbitals"),
         Binding("V", "toggle_visual", "Visual"),
+        Binding("R", "toggle_renderer", "Renderer"),
         Binding("m", "cycle_view_mode_next", "Mode"),
         Binding("M", "cycle_view_mode_prev", "Mode-", show=False),
         Binding("S", "toggle_sidebar", "Sidebar"),
@@ -741,11 +846,13 @@ class MoltuiApp(App):
         trajectory_data: TrajectoryData | None = None,
         normal_mode_data: NormalModeData | None = None,
         use_kitty: bool = False,
+        kitty_available: bool = False,
     ):
         super().__init__()
         # Without color, the cells cannot say which image they show.
-        self.use_kitty = use_kitty and not self.no_color
-        self.set_class(self.use_kitty, "-kitty")
+        self.kitty_available = (use_kitty or kitty_available) and not self.no_color
+        self._start_with_kitty = use_kitty and self.kitty_available
+        self.set_class(self._start_with_kitty, "-kitty")
         self.molecule = molecule
         self.filepath = filepath
         self._isosurfaces = isosurfaces or []
@@ -773,9 +880,10 @@ class MoltuiApp(App):
         self.title = self._title_text()
 
     def compose(self) -> ComposeResult:
-        yield Header()
+        with Header():
+            yield Label(id="renderer")
         with Horizontal(id="main-content"):
-            yield MoleculeView(self.use_kitty)
+            yield MoleculeView(self._start_with_kitty)
             yield GeometryPanel()
             yield MOPanel()
             yield NormalModePanel()
@@ -804,6 +912,8 @@ class MoltuiApp(App):
     def on_mount(self) -> None:
         view = self.query_one(MoleculeView)
         view.set_molecule(self.molecule, self._isosurfaces)
+        label = self.query_one("#renderer", Label)
+        self.watch(view, "renderer", lambda name: label.update(name))
         panel = self.query_one(GeometryPanel)
         self._display_geometry = self._build_display_geometry()
         panel.set_molecule(self._display_geometry.molecule, self._display_geometry.parent_indices)
@@ -893,6 +1003,8 @@ class MoltuiApp(App):
                     return False
             else:
                 return False
+        if action == "toggle_renderer" and not self.kitty_available:
+            return False
         if action in ("panel_next", "panel_prev"):
             if not self._panel_is_open():
                 return False
@@ -1092,61 +1204,38 @@ class MoltuiApp(App):
         self._is_playing = False
         self._update_title()
 
-    def action_rotate_up(self) -> None:
+    def _turn_or_pan(self, x: int, y: int) -> None:
+        """Move one step toward +x (right) or +y (up)."""
         view = self.query_one(MoleculeView)
         if view.pan_mode:
-            view.pan_y -= view.camera_distance * 0.05
-            view._clamp_pan()
+            step = view.camera_distance * 0.05
+            view.move(pan=(-x * step, -y * step))
         else:
-            view.rot_matrix = rotation_matrix(0.1, 0, 0) @ view.rot_matrix
-        view._invalidate_cache()
+            view.move(rotate=(y * 0.1, x * 0.1, 0.0))
+
+    def action_rotate_up(self) -> None:
+        self._turn_or_pan(0, 1)
 
     def action_rotate_down(self) -> None:
-        view = self.query_one(MoleculeView)
-        if view.pan_mode:
-            view.pan_y += view.camera_distance * 0.05
-            view._clamp_pan()
-        else:
-            view.rot_matrix = rotation_matrix(-0.1, 0, 0) @ view.rot_matrix
-        view._invalidate_cache()
+        self._turn_or_pan(0, -1)
 
     def action_rotate_left(self) -> None:
-        view = self.query_one(MoleculeView)
-        if view.pan_mode:
-            view.pan_x += view.camera_distance * 0.05
-            view._clamp_pan()
-        else:
-            view.rot_matrix = rotation_matrix(0, -0.1, 0) @ view.rot_matrix
-        view._invalidate_cache()
+        self._turn_or_pan(-1, 0)
 
     def action_rotate_right(self) -> None:
-        view = self.query_one(MoleculeView)
-        if view.pan_mode:
-            view.pan_x -= view.camera_distance * 0.05
-            view._clamp_pan()
-        else:
-            view.rot_matrix = rotation_matrix(0, 0.1, 0) @ view.rot_matrix
-        view._invalidate_cache()
+        self._turn_or_pan(1, 0)
 
     def action_rotate_cw(self) -> None:
-        view = self.query_one(MoleculeView)
-        view.rot_matrix = rotation_matrix(0, 0, 0.1) @ view.rot_matrix
-        view._invalidate_cache()
+        self.query_one(MoleculeView).move(rotate=(0.0, 0.0, 0.1))
 
     def action_rotate_ccw(self) -> None:
-        view = self.query_one(MoleculeView)
-        view.rot_matrix = rotation_matrix(0, 0, -0.1) @ view.rot_matrix
-        view._invalidate_cache()
+        self.query_one(MoleculeView).move(rotate=(0.0, 0.0, -0.1))
 
     def action_zoom_in(self) -> None:
-        view = self.query_one(MoleculeView)
-        view.camera_distance = max(1.0, view.camera_distance - 0.5)
-        view._invalidate_cache()
+        self.query_one(MoleculeView).move(zoom=-0.5)
 
     def action_zoom_out(self) -> None:
-        view = self.query_one(MoleculeView)
-        view.camera_distance += 0.5
-        view._invalidate_cache()
+        self.query_one(MoleculeView).move(zoom=0.5)
 
     def action_toggle_mode(self) -> None:
         view = self.query_one(MoleculeView)
@@ -1156,6 +1245,7 @@ class MoltuiApp(App):
 
     def action_center(self) -> None:
         view = self.query_one(MoleculeView)
+        view.stop_moving()
         view.pan_x = 0.0
         view.pan_y = 0.0
         view._invalidate_cache()
@@ -1218,6 +1308,12 @@ class MoltuiApp(App):
         self.theme = "textual-dark" if view.dark_bg else "textual-light"
         view._invalidate_cache()
 
+    def action_toggle_renderer(self) -> None:
+        view = self.query_one(MoleculeView)
+        view.set_use_kitty(not view.use_kitty)
+        self.set_class(view.use_kitty, "-kitty")
+        self._debounced_switch_mo()  # images need finer orbitals
+
     def action_toggle_orbitals(self) -> None:
         view = self.query_one(MoleculeView)
         if not view.show_orbitals and self.normal_mode_data is not None and self._is_playing:
@@ -1228,6 +1324,7 @@ class MoltuiApp(App):
 
     def action_reset_view(self) -> None:
         view = self.query_one(MoleculeView)
+        view.stop_moving()
         view.rot_matrix = rotation_matrix(0.2, 0.5, 0.0)
         view.pan_x = 0.0
         view.pan_y = 0.0
@@ -1311,15 +1408,10 @@ class MoltuiApp(App):
         self, shown: list[IsosurfaceMesh], mo_idx: int, isovalue: float
     ) -> list[IsosurfaceMesh]:
         """Rebuild the displayed isosurfaces at export quality."""
-        cube_data = self._cube_data
-        if cube_data is None and self.orbital_data is not None and self.orbital_data.n_mos > 0:
-            from .molden import evaluate_mo
-
-            cube_data = evaluate_mo(
-                self.orbital_data, mo_idx, grid_shape=_EXPORT_GRID_SHAPE, cache_aos=False
-            )
-        if cube_data is not None:
-            shown = extract_isosurfaces(cube_data, isovalue=isovalue, smooth_normals=True)
+        if self._cube_data is not None:
+            shown = extract_isosurfaces(self._cube_data, isovalue=isovalue, smooth_normals=True)
+        elif self.orbital_data is not None and self.orbital_data.n_mos > 0:
+            shown = _compute_fine_mo_isosurfaces(self.orbital_data, mo_idx, isovalue)
         return [replace(m, color=_EXPORT_LOBE_COLORS.get(m.color, m.color)) for m in shown]
 
     async def _export_async(self, out_path: Path) -> None:
@@ -1343,19 +1435,17 @@ class MoltuiApp(App):
         if isos:
             isos = await asyncio.to_thread(self._export_isosurfaces, isos, mo_idx, isovalue)
 
-        pixels, _ = await asyncio.to_thread(
-            render_scene,
-            *_EXPORT_SIZE,
+        pixels = await asyncio.to_thread(
+            _draw_export,
             mol,
             rot,
-            _EXPORT_CAMERA_DISTANCE,
+            transparent,
             bg_color=bg,
             isosurfaces=isos,
             show_cell=show_cell,
             pan=pan,
             fov=fov,
             isosurface_alpha=opacity,
-            transparent_bg=transparent,
             **render_kwargs,
         )
 
@@ -1683,10 +1773,10 @@ class MoltuiApp(App):
     def on_visual_panel_isovalue_changed(self, event: VisualPanel.IsovalueChanged) -> None:
         self.isovalue = event.isovalue
         if self._cube_data is not None:
-            self._isosurfaces = extract_isosurfaces(
-                self._cube_data, isovalue=self.isovalue, smooth_normals=self.use_kitty
-            )
             view = self.query_one(MoleculeView)
+            self._isosurfaces = extract_isosurfaces(
+                self._cube_data, isovalue=self.isovalue, smooth_normals=view.use_kitty
+            )
             view.isosurfaces = self._isosurfaces
             view._invalidate_cache()
         elif self.orbital_data is not None and self.orbital_data.n_mos > 0:
@@ -1815,9 +1905,11 @@ class MoltuiApp(App):
         try:
             if self.orbital_data is None:
                 return
-            isosurfaces = await asyncio.to_thread(
-                _compute_mo_isosurfaces, self.orbital_data, target_mo, self.isovalue
-            )
+            args = (self.orbital_data, target_mo, self.isovalue)
+            if self.query_one(MoleculeView).use_kitty:
+                isosurfaces = await asyncio.to_thread(_compute_fine_mo_isosurfaces, *args)
+            else:
+                isosurfaces = await asyncio.to_thread(_compute_mo_isosurfaces, *args)
             # If user moved again while this was computing, skip stale frame.
             if target_mo != self.current_mo:
                 return
@@ -1981,6 +2073,13 @@ def _prepare_trexio_cli_session(
 
 def run():
     import argparse
+    import sys
+    import warnings
+
+    if sys.platform == "darwin":
+        # On Apple M4 chips, NumPy < 2.3 warns about matrix products that are correct:
+        # https://github.com/numpy/numpy/issues/28687
+        warnings.filterwarnings("ignore", ".* encountered in matmul", RuntimeWarning)
 
     parser = argparse.ArgumentParser(
         prog="moltui",
@@ -2006,8 +2105,6 @@ def run():
     try:
         filetype = _detect_filetype(filepath)
     except ValueError as exc:
-        import sys
-
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
     isosurfaces: list[IsosurfaceMesh] = []
@@ -2022,8 +2119,6 @@ def run():
         try:
             molden_file = _convert_gbw_to_molden(filepath)
         except RuntimeError as exc:
-            import sys
-
             print(f"Error: {exc}", file=sys.stderr)
             sys.exit(1)
         gbw_tmpdir = molden_file.parent
@@ -2119,12 +2214,13 @@ def run():
         else:
             molecule = load_molecule(filepath)
 
-        use_kitty = parsed.renderer == "kitty" or (
-            parsed.renderer == "auto" and kitty.is_supported()
-        )
-        if use_kitty:
+        kitty_available = kitty.is_supported() or parsed.renderer == "kitty"
+        if kitty_available:
             # Often lost over ssh, but the image id in the cells needs exact colors.
             os.environ.setdefault("COLORTERM", "truecolor")
+        use_kitty = kitty_available and parsed.renderer != "braille"
+        if use_kitty and orbital_data is not None and orbital_data.n_mos > 0:
+            isosurfaces = _compute_fine_mo_isosurfaces(orbital_data, current_mo, 0.05)
         app = MoltuiApp(
             molecule=molecule,
             filepath=parsed.file,
@@ -2134,6 +2230,7 @@ def run():
             trajectory_data=trajectory_data,
             normal_mode_data=normal_mode_data,
             use_kitty=use_kitty,
+            kitty_available=kitty_available,
         )
         app._cube_data = cube_data_for_app
         if filetype == "trexio":
@@ -2144,8 +2241,6 @@ def run():
             )
         app.run()
     except ValueError as exc:
-        import sys
-
         print(f"Error: {exc}", file=sys.stderr)
         sys.exit(1)
     finally:

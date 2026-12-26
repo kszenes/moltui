@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -19,9 +20,11 @@ from textual.css.query import NoMatches
 from textual.events import Key
 from textual.markup import escape
 from textual.strip import Strip
+from textual.timer import Timer
 from textual.widget import Widget
 from textual.widgets import DataTable, Footer, Header, RadioSet, TabbedContent
 
+from . import kitty
 from .elements import Molecule
 from .export_dialog import EXPORT_BAR_HEIGHT, ExportDialog
 from .geometry_panel import GeometryPanel
@@ -99,6 +102,11 @@ _EXPORT_SIZE = (1600, 1200)
 _EXPORT_MARGIN = 0.08
 # A distant camera with a matching field of view is effectively orthographic.
 _EXPORT_CAMERA_DISTANCE = 400.0
+
+# Terminal images: a quick one while the view changes, then a sharp one once it rests.
+_DRAFT_PIXELS = 500_000
+_SHARP_PIXELS = 2_500_000
+_SHARP_DELAY = 0.15
 
 
 def _export_render_kwargs(view: "MoleculeView") -> ExportRenderKwargs:
@@ -213,7 +221,7 @@ def _compute_mo_isosurfaces(
     from .molden import evaluate_mo
 
     cube_data = evaluate_mo(orbital_data, mo_idx, grid_shape=grid_shape)
-    return extract_isosurfaces(cube_data, isovalue=isovalue)
+    return extract_isosurfaces(cube_data, isovalue=isovalue, smooth_normals=True)
 
 
 def _compute_parent_indices(base: Molecule, augmented: Molecule) -> list[int]:
@@ -269,12 +277,14 @@ class DisplayGeometry:
 
 
 class MoleculeView(Widget):
-    """Braille-based 3D molecule renderer."""
+    """3D molecule renderer: an image where the terminal supports it, else braille."""
 
     can_focus = True
 
-    def __init__(self) -> None:
+    def __init__(self, use_kitty: bool = False) -> None:
         super().__init__()
+        self.use_kitty = use_kitty
+        self.image_opacity = DEFAULT_EXPORT_OPACITY  # of the isosurfaces in terminal images
         self.molecule: Molecule | None = None
         self.isosurfaces: list[IsosurfaceMesh] = []
         self.rot_matrix = rotation_matrix(0.2, 0.5, 0.0)
@@ -302,6 +312,18 @@ class MoleculeView(Widget):
         self.shininess = _VIEW_LIGHTING["shininess"]
         self._cached_strips: list[Strip] = []
         self._cached_size: tuple[int, int] = (0, 0)
+        self._sharp_timer: Timer | None = None
+        self._sharp_task: asyncio.Task[None] | None = None
+        self._image_version = 0
+
+    def on_mount(self) -> None:
+        if self.use_kitty:
+            # The terminal drops the image while the app is suspended.
+            self.app.app_resume_signal.subscribe(self, lambda _: self._invalidate_cache())
+
+    def on_unmount(self) -> None:
+        if self.use_kitty:
+            self._write_to_terminal(kitty.delete_image())
 
     def set_molecule(
         self, molecule: Molecule, isosurfaces: list[IsosurfaceMesh] | None = None
@@ -341,15 +363,17 @@ class MoleculeView(Widget):
             return self._cached_strips[y]
         return Strip.blank(w)
 
-    def _export_frame(self, cols: int, rows: int) -> tuple[int, int, int, int] | None:
+    def _export_frame(
+        self, cols: int, rows: int, cell: tuple[int, int]
+    ) -> tuple[int, int, int, int] | None:
         """Largest export-shaped area above the export bar: (left, top, cols, rows) in cells."""
         rows -= max(0, self.region.bottom - (self.screen.size.height - EXPORT_BAR_HEIGHT))
-        aspect = _EXPORT_SIZE[0] / _EXPORT_SIZE[1]
-        # One cell on each side is for the outline. A cell is 2 dots wide and 4 high.
-        frame_rows = min(rows - 2, int((cols - 2) / (2 * aspect)))
+        cols_per_row = _EXPORT_SIZE[0] / _EXPORT_SIZE[1] * cell[1] / cell[0]
+        # One cell on each side is for the outline.
+        frame_rows = min(rows - 2, int((cols - 2) / cols_per_row))
         if frame_rows < 1:
             return None
-        frame_cols = round(frame_rows * 2 * aspect)
+        frame_cols = round(frame_rows * cols_per_row)
         return (cols - frame_cols) // 2, (rows - frame_rows) // 2, frame_cols, frame_rows
 
     def _rebuild(self, cols: int, rows: int) -> None:
@@ -359,20 +383,23 @@ class MoleculeView(Widget):
             self._cached_strips = [Strip.blank(cols) for _ in range(rows)]
             return
 
-        px_w = cols * 2
-        px_h = rows * 4
+        # A braille cell is 2 dots wide and 4 high.
+        image_cell = kitty.cell_size() if self.use_kitty and rows <= kitty.MAX_ROWS else None
+        cell_w, cell_h = image_cell or (2, 4)
+        px_w = cols * cell_w
+        px_h = rows * cell_h
 
         bg = (0, 0, 0) if self.dark_bg else (255, 255, 255)
         rot = self.rot_matrix
 
         mol, isos, show_cell = _build_view_render_scene(self)
         hl: set[int] | None = None
-        frame = self._export_frame(cols, rows) if self.export_preview else None
+        frame = self._export_frame(cols, rows, (cell_w, cell_h)) if self.export_preview else None
         size = (px_w, px_h)
         distance = self.camera_distance
         fov, pan = None, (self.pan_x, self.pan_y)
         if frame is not None:
-            size = (frame[2] * 2, frame[3] * 4)
+            size = (frame[2] * cell_w, frame[3] * cell_h)
             distance = _EXPORT_CAMERA_DISTANCE
             fov, pan = _export_camera(self, mol, isos, show_cell, _EXPORT_SIZE)
         elif self.highlighted_display_positions:
@@ -384,38 +411,21 @@ class MoleculeView(Widget):
             hl = hl_set or None
         elif self.highlighted_atoms:
             hl = self.highlighted_atoms
-        pixels, hit = render_scene(
-            *size,
-            mol,
-            rot,
-            distance,
-            bg_color=bg,
-            isosurfaces=isos,
-            ssaa=1,
-            pan=pan,
-            fov=fov,
-            highlighted_atoms=hl,
-            licorice=self.licorice,
-            vdw=self.vdw,
-            ambient=self.ambient,
-            diffuse=self.diffuse,
-            specular=self.specular,
-            shininess=self.shininess,
-            atom_scale=self.atom_scale,
-            bond_radius=self.bond_radius,
-            show_cell=show_cell,
-        )
+        scene = {
+            "rot": rot,
+            "camera_distance": distance,
+            "bg_color": bg,
+            "isosurfaces": isos,
+            "pan": pan,
+            "fov": fov,
+            "highlighted_atoms": hl,
+            "show_cell": show_cell,
+        }
 
         # Characters drawn over the image: atom numbers or the export outline
         label_cells: dict[tuple[int, int], tuple[str, Style]] = {}
         if frame is not None:
             left, top, frame_cols, frame_rows = frame
-            area = np.s_[top * 4 : (top + frame_rows) * 4, left * 2 : (left + frame_cols) * 2]
-            frame_pixels, frame_hit = pixels, hit
-            pixels = np.full((px_h, px_w, 3), bg, dtype=np.uint8)
-            hit = np.zeros((px_h, px_w), dtype=bool)
-            pixels[area], hit[area] = frame_pixels, frame_hit
-
             outline = Style(color="rgb(128,128,128)", bgcolor=f"rgb({bg[0]},{bg[1]},{bg[2]})")
             right, bottom = left + frame_cols, top + frame_rows
             for c in range(left, right):
@@ -426,23 +436,6 @@ class MoleculeView(Widget):
             corners |= {(bottom, left - 1): "└", (bottom, right): "┘"}
             label_cells.update({cell: (ch, outline) for cell, ch in corners.items()})
 
-        blocks = pixels.reshape(rows, 4, cols, 2, 3)
-        is_on = hit.reshape(rows, 4, cols, 2)
-
-        on_count = is_on.sum(axis=(1, 3))
-        on_mask = is_on[:, :, :, :, None]
-        color_sum = (blocks * on_mask).sum(axis=(1, 3))
-        safe_count = np.maximum(on_count, 1)[:, :, None]
-        avg_fg = (color_sum / safe_count).astype(np.uint8)
-
-        if self.dark_bg:
-            braille_bits = np.where(is_on, _BRAILLE_MAP[None, :, None, :], 0)
-        else:
-            # Light mode: invert braille so atom color becomes cell background
-            braille_bits = np.where(~is_on, _BRAILLE_MAP[None, :, None, :], 0)
-        codepoints = 0x2800 + braille_bits.sum(axis=(1, 3)).astype(np.uint32)
-
-        any_hit = on_count > 0
         bg_style = Style(bgcolor=f"rgb({bg[0]},{bg[1]},{bg[2]})")
 
         # Compute atom number label positions if enabled
@@ -472,14 +465,60 @@ class MoleculeView(Widget):
                 sx = px_w / 2 + pos[0] * fov / pos[2] * scale
                 sy = px_h / 2 - pos[1] * fov / pos[2] * scale
                 # Convert pixel coords to terminal cell coords
-                cell_col = int(sx / 2)
-                cell_row = int(sy / 4) - 1  # place label above atom
+                cell_col = int(sx / cell_w)
+                cell_row = int(sy / cell_h) - 1  # place label above atom
                 label_idx = parent_lookup[idx] if idx < len(parent_lookup) else idx
                 label = str(label_idx + 1)
                 for ci, ch in enumerate(label):
                     c = cell_col + ci
                     if 0 <= cell_row < rows and 0 <= c < cols:
                         label_cells[(cell_row, c)] = (ch, label_style)
+
+        if image_cell is not None:
+            area = frame or (0, 0, cols, rows)
+            self._draw_image(mol, scene, size, area)
+            self._cached_strips = self._image_strips(cols, rows, area, label_cells, bg_style)
+            return
+
+        pixels, hit = render_scene(
+            *size,
+            mol,
+            **scene,
+            ssaa=1,
+            licorice=self.licorice,
+            vdw=self.vdw,
+            ambient=self.ambient,
+            diffuse=self.diffuse,
+            specular=self.specular,
+            shininess=self.shininess,
+            atom_scale=self.atom_scale,
+            bond_radius=self.bond_radius,
+        )
+        if frame is not None:
+            left, top, frame_cols, frame_rows = frame
+            area = np.s_[top * 4 : (top + frame_rows) * 4, left * 2 : (left + frame_cols) * 2]
+            frame_pixels, frame_hit = pixels, hit
+            pixels = np.full((px_h, px_w, 3), bg, dtype=np.uint8)
+            hit = np.zeros((px_h, px_w), dtype=bool)
+            pixels[area], hit[area] = frame_pixels, frame_hit
+
+        blocks = pixels.reshape(rows, 4, cols, 2, 3)
+        is_on = hit.reshape(rows, 4, cols, 2)
+
+        on_count = is_on.sum(axis=(1, 3))
+        on_mask = is_on[:, :, :, :, None]
+        color_sum = (blocks * on_mask).sum(axis=(1, 3))
+        safe_count = np.maximum(on_count, 1)[:, :, None]
+        avg_fg = (color_sum / safe_count).astype(np.uint8)
+
+        if self.dark_bg:
+            braille_bits = np.where(is_on, _BRAILLE_MAP[None, :, None, :], 0)
+        else:
+            # Light mode: invert braille so atom color becomes cell background
+            braille_bits = np.where(~is_on, _BRAILLE_MAP[None, :, None, :], 0)
+        codepoints = 0x2800 + braille_bits.sum(axis=(1, 3)).astype(np.uint32)
+
+        any_hit = on_count > 0
 
         strips = []
         for row in range(rows):
@@ -533,6 +572,64 @@ class MoleculeView(Widget):
 
         self._cached_strips = strips
 
+    def _image_strips(
+        self,
+        cols: int,
+        rows: int,
+        area: tuple[int, int, int, int],
+        label_cells: dict[tuple[int, int], tuple[str, Style]],
+        bg_style: Style,
+    ) -> list[Strip]:
+        """Cells that show the terminal image in `area`: (left, top, cols, rows)."""
+        left, top, area_cols, area_rows = area
+        strips = []
+        for row in range(rows):
+            cells = [Segment(" ", bg_style)] * cols
+            if top <= row < top + area_rows:
+                cells[left : left + area_cols] = kitty.placeholder_cells(
+                    row - top, area_cols, bg_style
+                )
+            strips.append(cells)
+        for (row, col), (ch, style) in label_cells.items():
+            strips[row][col] = Segment(ch, style)
+        return [Strip(cells, cols) for cells in strips]
+
+    def _draw_image(
+        self, mol: Molecule, scene: dict, size: tuple[int, int], area: tuple[int, int, int, int]
+    ) -> None:
+        """Send a quick image now, and a sharp one once the view stops changing."""
+        look = {**_export_render_kwargs(self), "cell_dash": None}
+        look["isosurface_alpha"] = self.image_opacity
+        if not self.dark_bg:
+            mol = _darken_carbons(mol)
+
+        def image(max_pixels: int, ssaa: int) -> str:
+            scale = min(1.0, (max_pixels / (size[0] * size[1])) ** 0.5)
+            width, height = (max(1, round(length * scale)) for length in size)
+            pixels, _ = render_scene(width, height, mol, **scene, **{**look, "ssaa": ssaa})
+            return kitty.show_image(pixels, *area[2:])
+
+        self._image_version += 1
+        version = self._image_version
+
+        async def sharpen() -> None:
+            data = await asyncio.to_thread(image, _SHARP_PIXELS, 2)
+            if version == self._image_version:  # else the view has changed meanwhile
+                self._write_to_terminal(data)
+
+        def start_sharpen() -> None:
+            self._sharp_task = asyncio.create_task(sharpen())
+
+        if self._sharp_timer is not None:
+            self._sharp_timer.stop()
+        self._sharp_timer = self.set_timer(_SHARP_DELAY, start_sharpen)
+        self._write_to_terminal(image(_DRAFT_PIXELS, 1))
+
+    def _write_to_terminal(self, data: str) -> None:
+        driver = self.app._driver
+        if driver is not None:
+            driver.write(data)
+
 
 class MoltuiApp(App):
     CSS = """
@@ -544,6 +641,10 @@ class MoltuiApp(App):
     }
     MoleculeView {
         width: 1fr;
+    }
+    /* Dimming would change the cell colors that say which image to show. */
+    .-kitty CommandPalette {
+        background: transparent;
     }
     """
 
@@ -587,8 +688,12 @@ class MoltuiApp(App):
         current_mo: int = 0,
         trajectory_data: TrajectoryData | None = None,
         normal_mode_data: NormalModeData | None = None,
+        use_kitty: bool = False,
     ):
         super().__init__()
+        # Without color, the cells cannot say which image they show.
+        self.use_kitty = use_kitty and not self.no_color
+        self.set_class(self.use_kitty, "-kitty")
         self.molecule = molecule
         self.filepath = filepath
         self._isosurfaces = isosurfaces or []
@@ -618,7 +723,7 @@ class MoltuiApp(App):
     def compose(self) -> ComposeResult:
         yield Header()
         with Horizontal(id="main-content"):
-            yield MoleculeView()
+            yield MoleculeView(self.use_kitty)
             yield GeometryPanel()
             yield MOPanel()
             yield NormalModePanel()
@@ -1526,7 +1631,9 @@ class MoltuiApp(App):
     def on_visual_panel_isovalue_changed(self, event: VisualPanel.IsovalueChanged) -> None:
         self.isovalue = event.isovalue
         if self._cube_data is not None:
-            self._isosurfaces = extract_isosurfaces(self._cube_data, isovalue=self.isovalue)
+            self._isosurfaces = extract_isosurfaces(
+                self._cube_data, isovalue=self.isovalue, smooth_normals=self.use_kitty
+            )
             view = self.query_one(MoleculeView)
             view.isosurfaces = self._isosurfaces
             view._invalidate_cache()
@@ -1537,6 +1644,10 @@ class MoltuiApp(App):
         self, event: VisualPanel.ExportOpacityChanged
     ) -> None:
         self.export_opacity = event.export_opacity
+        view = self.query_one(MoleculeView)
+        view.image_opacity = event.export_opacity
+        if view.use_kitty:
+            view._invalidate_cache()
 
     def on_visual_panel_transparent_export_changed(
         self, event: VisualPanel.TransparentExportChanged
@@ -1790,7 +1901,7 @@ def _cli_homo_mo_isosurfaces(orbital_data: OrbitalData) -> tuple[list[Isosurface
 
     current_mo = orbital_data.homo_idx
     cube_data = evaluate_mo(orbital_data, current_mo)
-    return extract_isosurfaces(cube_data), current_mo
+    return extract_isosurfaces(cube_data, smooth_normals=True), current_mo
 
 
 def _prepare_trexio_cli_session(
@@ -1831,6 +1942,12 @@ def run():
             'or TREXIO .h5/.hdf5/.trexio; optional: pip install "moltui[trexio]")'
         ),
     )
+    parser.add_argument(
+        "--renderer",
+        choices=("auto", "kitty", "braille"),
+        default="auto",
+        help="draw with kitty graphics or braille characters (default: auto-detect)",
+    )
     parsed = parser.parse_args()
 
     filepath = parsed.file
@@ -1867,7 +1984,7 @@ def run():
         if filetype == "cube":
             cube_data = parse_cube_data(filepath)
             molecule = cube_data.molecule
-            isosurfaces = extract_isosurfaces(cube_data)
+            isosurfaces = extract_isosurfaces(cube_data, smooth_normals=True)
             cube_data_for_app = cube_data
         elif filetype == "molden":
             from .molden import load_molden_data
@@ -1950,6 +2067,12 @@ def run():
         else:
             molecule = load_molecule(filepath)
 
+        use_kitty = parsed.renderer == "kitty" or (
+            parsed.renderer == "auto" and kitty.is_supported()
+        )
+        if use_kitty:
+            # Often lost over ssh, but the image id in the cells needs exact colors.
+            os.environ.setdefault("COLORTERM", "truecolor")
         app = MoltuiApp(
             molecule=molecule,
             filepath=parsed.file,
@@ -1958,6 +2081,7 @@ def run():
             current_mo=current_mo,
             trajectory_data=trajectory_data,
             normal_mode_data=normal_mode_data,
+            use_kitty=use_kitty,
         )
         app._cube_data = cube_data_for_app
         if filetype == "trexio":

@@ -4,6 +4,13 @@
 
 - Add an Atoms tab to the geometry sidebar as requested in #24.
 
+## [0.7.0](https://github.com/kszenes/moltui/compare/v0.6.1...v0.7.0) (2026-12-26)
+
+
+### Features
+
+* add publication-quality PNG export ([#32](https://github.com/kszenes/moltui/issues/32)) ([663e170](https://github.com/kszenes/moltui/commit/663e17047b80b02879aff38806397ffb7bc53583))
+
 ## [0.6.1](https://github.com/kszenes/moltui/compare/v0.6.0...v0.6.1) (2026-07-29)
 
 

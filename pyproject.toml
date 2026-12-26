@@ -32,7 +32,7 @@ Repository = "https://github.com/kszenes/moltui"
 Issues = "https://github.com/kszenes/moltui/issues"
 
 [project.optional-dependencies]
-all = ["moltui[trexio]"]
+all = ["moltui[gpu]", "moltui[trexio]"]
 dev = [
     "moltui[test-pyscf]",
     "moltui[test-trexio]",
@@ -40,6 +40,7 @@ dev = [
     "moltui[test-iodata]",
 ]
 
+gpu = ["wgpu>=0.19"]
 trexio = ["trexio>=2.0"]
 
 test = [

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
+    from .gpu_renderer import GpuRenderer
     from .molden import OrbitalData
 
 import numpy as np
@@ -103,7 +104,8 @@ _EXPORT_MARGIN = 0.08
 # A distant camera with a matching field of view is effectively orthographic.
 _EXPORT_CAMERA_DISTANCE = 400.0
 
-# Terminal images: a quick one while the view changes, then a sharp one once it rests.
+# Terminal images: always sharp on a GPU. Without one, a quick image while the view
+# changes, then a sharp one once it rests.
 _DRAFT_PIXELS = 500_000
 _SHARP_PIXELS = 2_500_000
 _SHARP_DELAY = 0.15
@@ -276,6 +278,16 @@ class DisplayGeometry:
         return self.parent_indices[atom_index]
 
 
+def _load_gpu_renderer() -> GpuRenderer | None:
+    """The GPU renderer, or None without wgpu or a usable GPU."""
+    try:
+        from .gpu_renderer import GpuRenderer
+
+        return GpuRenderer()
+    except Exception:  # drivers fail in many ways, and the CPU renderer always works
+        return None
+
+
 class MoleculeView(Widget):
     """3D molecule renderer: an image where the terminal supports it, else braille."""
 
@@ -315,11 +327,20 @@ class MoleculeView(Widget):
         self._sharp_timer: Timer | None = None
         self._sharp_task: asyncio.Task[None] | None = None
         self._image_version = 0
+        self._image_layout: tuple | None = None  # what the cells around the image show
+        self._gpu: GpuRenderer | None = None
+        self._gpu_task: asyncio.Task[None] | None = None
 
     def on_mount(self) -> None:
         if self.use_kitty:
-            # The terminal drops the image while the app is suspended.
-            self.app.app_resume_signal.subscribe(self, lambda _: self._invalidate_cache())
+            # The terminal drops the image and the text while the app is suspended.
+            self.app.app_resume_signal.subscribe(self, lambda _: self._repaint())
+            self._gpu_task = asyncio.create_task(self._start_gpu())
+
+    async def _start_gpu(self) -> None:
+        self._gpu = await asyncio.to_thread(_load_gpu_renderer)
+        if self._gpu is not None:
+            self._invalidate_cache()
 
     def on_unmount(self) -> None:
         if self.use_kitty:
@@ -345,9 +366,26 @@ class MoleculeView(Widget):
         self.pan_x = max(-max_pan, min(max_pan, self.pan_x))
         self.pan_y = max(-max_pan, min(max_pan, self.pan_y))
 
-    def _invalidate_cache(self) -> None:
+    def _repaint(self) -> None:
         self._cached_size = (0, 0)
         self.refresh()
+
+    def _invalidate_cache(self) -> None:
+        if self._image_layout is None:
+            self._repaint()
+        else:
+            self._cached_size = (0, 0)
+            self.call_later(self._redraw_image)
+
+    def _redraw_image(self) -> None:
+        """Send a new image, and repaint the cells that show it only if they changed."""
+        size = (self.size.width, self.size.height)
+        if size == self._cached_size:  # already drawn together with an earlier change
+            return
+        strips = self._cached_strips
+        self._rebuild(*size)
+        if self._cached_strips is not strips:
+            self.refresh()
 
     def _compute_parent_indices(self, augmented: Molecule) -> list[int]:
         """For each atom in `augmented`, return the index of the in-cell parent."""
@@ -477,9 +515,13 @@ class MoleculeView(Widget):
         if image_cell is not None:
             area = frame or (0, 0, cols, rows)
             self._draw_image(mol, scene, size, area)
-            self._cached_strips = self._image_strips(cols, rows, area, label_cells, bg_style)
+            layout = (cols, rows, area, label_cells, bg_style)
+            if layout != self._image_layout:
+                self._image_layout = layout
+                self._cached_strips = self._image_strips(*layout)
             return
 
+        self._image_layout = None
         pixels, hit = render_scene(
             *size,
             mol,
@@ -597,20 +639,32 @@ class MoleculeView(Widget):
     def _draw_image(
         self, mol: Molecule, scene: dict, size: tuple[int, int], area: tuple[int, int, int, int]
     ) -> None:
-        """Send a quick image now, and a sharp one once the view stops changing."""
-        look = {**_export_render_kwargs(self), "cell_dash": None}
-        look["isosurface_alpha"] = self.image_opacity
+        """Send a sharp image, or without a GPU a quick one until the view stops changing."""
+        look = dict(_export_render_kwargs(self), isosurface_alpha=self.image_opacity)
+        del look["cell_dash"]
         if not self.dark_bg:
             mol = _darken_carbons(mol)
 
-        def image(max_pixels: int, ssaa: int) -> str:
+        def image(max_pixels: int, ssaa: int, gpu: GpuRenderer | None = None) -> str:
             scale = min(1.0, (max_pixels / (size[0] * size[1])) ** 0.5)
             width, height = (max(1, round(length * scale)) for length in size)
-            pixels, _ = render_scene(width, height, mol, **scene, **{**look, "ssaa": ssaa})
+            options = {**scene, **look, "ssaa": ssaa}
+            if gpu is not None:
+                pixels = gpu.render(width, height, mol, **options)
+            else:
+                pixels, _ = render_scene(width, height, mol, **options)
             return kitty.show_image(pixels, *area[2:])
 
         self._image_version += 1
         version = self._image_version
+        if self._sharp_timer is not None:
+            self._sharp_timer.stop()
+        if self._gpu is not None:
+            try:
+                self._write_to_terminal(image(_SHARP_PIXELS, 2, self._gpu))
+                return
+            except Exception:  # e.g. the GPU was reset: go on without it
+                self._gpu = None
 
         async def sharpen() -> None:
             data = await asyncio.to_thread(image, _SHARP_PIXELS, 2)
@@ -620,8 +674,6 @@ class MoleculeView(Widget):
         def start_sharpen() -> None:
             self._sharp_task = asyncio.create_task(sharpen())
 
-        if self._sharp_timer is not None:
-            self._sharp_timer.stop()
         self._sharp_timer = self.set_timer(_SHARP_DELAY, start_sharpen)
         self._write_to_terminal(image(_DRAFT_PIXELS, 1))
 

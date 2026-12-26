@@ -95,6 +95,7 @@ def sent(monkeypatch) -> list[str]:
     """What the app writes to the terminal besides Textual's own output."""
     output: list[str] = []
     monkeypatch.setattr(kitty, "cell_size", lambda: CELL)
+    monkeypatch.setattr("moltui.app._load_gpu_renderer", lambda: None)
     monkeypatch.setattr(MoleculeView, "_write_to_terminal", lambda _, data: output.append(data))
     return output
 
@@ -201,3 +202,62 @@ async def test_braille_without_kitty_or_color(sent, monkeypatch, no_color):
         assert "\U0010eeee" not in text
         assert any(0x2800 < ord(ch) < 0x2900 for ch in text)
     assert sent == []
+
+
+class _FakeGpu:
+    """Counts the frames it draws, and can be made to fail."""
+
+    def __init__(self) -> None:
+        self.frames = 0
+        self.broken = False
+
+    def render(self, width, height, molecule, rot, camera_distance, **options):
+        if self.broken:
+            raise RuntimeError("device lost")
+        self.frames += 1
+        return np.full((height, width, 3), 7, dtype=np.uint8)
+
+
+@pytest.fixture
+def gpu(sent, monkeypatch) -> _FakeGpu:
+    fake = _FakeGpu()
+    monkeypatch.setattr("moltui.app._load_gpu_renderer", lambda: fake)
+    return fake
+
+
+@pytest.mark.asyncio
+async def test_gpu_draws_one_sharp_image_per_change(sent, gpu, monkeypatch):
+    app = MoltuiApp(_molecule(), use_kitty=True)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _until(pilot, lambda: gpu.frames)
+        await pilot.pause(0.3)
+        view = app.query_one(MoleculeView)
+        painted: list[int] = []
+        render_line = view.render_line
+        monkeypatch.setattr(view, "render_line", lambda y: (painted.append(y), render_line(y))[1])
+        sent.clear()
+        app.action_rotate_left()
+        await _until(pilot, lambda: sent)
+        await pilot.pause(0.3)  # long enough for a second image, which must not come
+        (image,) = _images("".join(sent))
+        assert image.shape[:2] == (view.size.height * CELL[1], view.size.width * CELL[0])
+        assert (image == 7).all()
+        assert painted == []  # the cells stay the same, only the image is new
+
+        app.action_toggle_atom_numbers()
+        await _until(pilot, lambda: painted)
+        text = "".join(view.render_line(y).text for y in range(view.size.height))
+        assert "1" in text and "2" in text
+
+
+@pytest.mark.asyncio
+async def test_broken_gpu_falls_back_to_the_cpu(sent, gpu):
+    app = MoltuiApp(_molecule(), use_kitty=True)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _until(pilot, lambda: gpu.frames)
+        gpu.broken = True
+        sent.clear()
+        app.action_rotate_left()
+        await _until(pilot, lambda: sent)
+        assert _images(sent[0])[0].max() > 100
+        assert app.query_one(MoleculeView)._gpu is None

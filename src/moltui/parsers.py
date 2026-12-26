@@ -4,7 +4,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .elements import Atom, Element, Molecule, get_element, get_element_by_number
+from .elements import ELEMENTS, Atom, Element, Molecule, get_element, get_element_by_number
 
 BOHR_TO_ANGSTROM = 0.529177249
 
@@ -16,6 +16,7 @@ class CubeData:
     axes: np.ndarray  # (3, 3) step vectors in Bohr
     n_points: tuple[int, int, int]
     data: np.ndarray  # (n1, n2, n3) volumetric data
+    n_datasets: int = 1  # stored per grid point in the file; only the first is kept
 
 
 @dataclass
@@ -23,6 +24,7 @@ class XYZTrajectory:
     molecule: Molecule
     frames: np.ndarray  # (n_frames, n_atoms, 3) in Angstrom
     lattice: np.ndarray | None = None  # (3, 3) in Angstrom, or None
+    lattices: np.ndarray | None = None  # (n_frames, 3, 3) when the cell changes
 
 
 @dataclass
@@ -321,6 +323,7 @@ def parse_xyz_trajectory(filepath: str | Path) -> XYZTrajectory:
     frames: list[np.ndarray] = []
     symbols_ref: list[str] | None = None
     lattice: np.ndarray | None = None
+    lattices: list[np.ndarray] = []
     species_col = 0
     pos_col = 1
     is_first_frame = True
@@ -341,11 +344,16 @@ def parse_xyz_trajectory(filepath: str | Path) -> XYZTrajectory:
         if frame_end > len(lines):
             raise ValueError("Unexpected end of XYZ file while reading frame atoms")
 
+        comment_line = lines[comment_idx] if comment_idx < len(lines) else ""
+        metadata = _parse_xyz_comment_metadata(comment_line)
+        if "Lattice" in metadata and (is_first_frame or lattice is not None):
+            frame_lattice = _parse_lattice(metadata["Lattice"])
+            if is_first_frame:
+                lattice = frame_lattice
+            lattices.append(frame_lattice)
+        elif lattices:
+            lattices.append(lattices[-1])  # frame without a cell: keep the previous one
         if is_first_frame:
-            comment_line = lines[comment_idx] if comment_idx < len(lines) else ""
-            metadata = _parse_xyz_comment_metadata(comment_line)
-            if "Lattice" in metadata:
-                lattice = _parse_lattice(metadata["Lattice"])
             if "Properties" in metadata:
                 species_col, pos_col = _parse_properties_spec(metadata["Properties"])
             is_first_frame = False
@@ -389,7 +397,13 @@ def parse_xyz_trajectory(filepath: str | Path) -> XYZTrajectory:
     ]
     mol = Molecule(atoms=atoms, bonds=[], lattice=lattice)
     mol.detect_bonds_auto()
-    return XYZTrajectory(molecule=mol, frames=np.stack(frames, axis=0), lattice=lattice)
+    cell_changes = any(not np.array_equal(cell, lattice) for cell in lattices)
+    return XYZTrajectory(
+        molecule=mol,
+        frames=np.stack(frames, axis=0),
+        lattice=lattice,
+        lattices=np.stack(lattices) if cell_changes else None,
+    )
 
 
 def _cif_fractional_to_cartesian_matrix(
@@ -552,13 +566,21 @@ def _apply_symops(
     return np.array(expanded_fracs, dtype=np.float64), expanded_symbols
 
 
+# All-caps labels such as CA1 or HO2 usually name an H, C, N or O site, not Ca or Ho.
+_AMBIGUOUS_CIF_LABELS = frozenset("HE HF HG HO CA CD CE CF CM CO CS NA NB ND NE NO NP OS".split())
+
+
 def _element_from_cif_label(label: str) -> str:
-    """Extract an element symbol from a CIF atom label like 'C1', 'Fe2+', 'H_a'."""
+    """Extract an element symbol from a CIF atom label like 'C1', 'Fe2+', 'CL1', 'H_a'."""
     label = label.strip()
     if not label:
         raise ValueError("Empty CIF atom label")
     if len(label) >= 2 and label[0].isalpha() and label[1].isalpha() and label[1].islower():
         return label[:2]
+    prefix = label[:2]
+    if prefix.isupper() and prefix.isalpha() and prefix not in _AMBIGUOUS_CIF_LABELS:
+        if prefix.capitalize() in ELEMENTS:
+            return prefix.capitalize()
     return label[0]
 
 
@@ -824,6 +846,7 @@ def parse_cube_data(filepath: str | Path) -> CubeData:
         n_atoms = abs(raw_natoms)
         has_mo = raw_natoms < 0
         origin = np.array([float(parts[1]), float(parts[2]), float(parts[3])])
+        n_datasets = int(parts[4]) if len(parts) > 4 else 1
 
         # Lines 3-5: grid dimensions and step vectors
         n_points = []
@@ -832,15 +855,21 @@ def parse_cube_data(filepath: str | Path) -> CubeData:
             parts = f.readline().split()
             n_points.append(int(parts[0]))
             axes[i] = [float(parts[1]), float(parts[2]), float(parts[3])]
+        # A negative first count means the file is in Angstrom instead of Bohr.
+        to_bohr = 1.0 / BOHR_TO_ANGSTROM if n_points[0] < 0 else 1.0
+        n_points = [abs(n) for n in n_points]
+        origin *= to_bohr
+        axes *= to_bohr
+        to_angstrom = to_bohr * BOHR_TO_ANGSTROM
 
         # Atom lines
         atoms = []
         for _ in range(n_atoms):
             parts = f.readline().split()
             atomic_number = int(parts[0])
-            x = float(parts[2]) * BOHR_TO_ANGSTROM
-            y = float(parts[3]) * BOHR_TO_ANGSTROM
-            z = float(parts[4]) * BOHR_TO_ANGSTROM
+            x = float(parts[2]) * to_angstrom
+            y = float(parts[3]) * to_angstrom
+            z = float(parts[4]) * to_angstrom
             atoms.append(
                 Atom(
                     element=get_element_by_number(atomic_number),
@@ -848,15 +877,25 @@ def parse_cube_data(filepath: str | Path) -> CubeData:
                 )
             )
 
-        # Skip MO line if present
+        # Orbital list if present: a count, then that many orbital numbers
         if has_mo:
-            f.readline()
+            orbitals = f.readline().split()
+            n_datasets = int(orbitals[0])
+            while len(orbitals) < 1 + n_datasets:
+                line = f.readline()
+                if not line:
+                    raise ValueError("Cube file ends inside its orbital list")
+                orbitals += line.split()
 
         # Read all remaining data
         data_text = f.read()
 
     values = np.array(data_text.split(), dtype=np.float64)
-    data = values.reshape(n_points[0], n_points[1], n_points[2])
+    expected = n_points[0] * n_points[1] * n_points[2] * n_datasets
+    if len(values) != expected:
+        raise ValueError(f"Cube file: expected {expected} values, found {len(values)}")
+    # Datasets are interleaved: every grid point lists one value per dataset.
+    data = values[::n_datasets].reshape(n_points[0], n_points[1], n_points[2])
 
     mol = Molecule(atoms=atoms, bonds=[])
     mol.detect_bonds()
@@ -867,6 +906,7 @@ def parse_cube_data(filepath: str | Path) -> CubeData:
         axes=axes,
         n_points=(n_points[0], n_points[1], n_points[2]),
         data=data,
+        n_datasets=n_datasets,
     )
 
 
@@ -931,7 +971,7 @@ def _zmat_to_cartesian(
                 d2 /= np.linalg.norm(d2)
             else:
                 d2 = bc_perp / bc_perp_norm
-            d3 = np.cross(n, d2)
+            d3 = np.cross(d2, n)  # IUPAC sign: positive dihedrals turn clockwise
 
             pos = coords[ref_a] + r * (
                 -n * np.cos(angle)

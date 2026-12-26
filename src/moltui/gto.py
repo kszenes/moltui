@@ -166,7 +166,7 @@ def parse_molden(filepath: str | Path) -> GtoBasis:
     mo_occupations: list[float] = []
     mo_symmetries: list[str] = []
     mo_spins: list[str] = []
-    mo_coeffs_list: list[list[float]] = []
+    mo_coeffs_list: list[dict[int, float]] = []  # AO index -> value; zeros may be omitted
     frequencies: list[float] = []
     normal_modes: list[np.ndarray] = []
     # Default: cartesian for d and above
@@ -289,7 +289,7 @@ def parse_molden(filepath: str | Path) -> GtoBasis:
         # --- [MO] section ---
         if tag == "mo":
             i += 1
-            current_coeffs: list[float] = []
+            current_coeffs: dict[int, float] = {}
             while i < len(lines):
                 mline = lines[i].strip()
                 if _section_tag(mline) is not None:
@@ -297,7 +297,7 @@ def parse_molden(filepath: str | Path) -> GtoBasis:
                 if mline.startswith("Sym="):
                     if current_coeffs:
                         mo_coeffs_list.append(current_coeffs)
-                        current_coeffs = []
+                        current_coeffs = {}
                     sym = mline.split("=")[1].strip()
                     # Remove leading digits
                     sym = sym.lstrip("0123456789")
@@ -313,7 +313,7 @@ def parse_molden(filepath: str | Path) -> GtoBasis:
                         # Some Molden writers omit Sym= for each MO and start
                         # the next orbital directly with Ene=.
                         mo_coeffs_list.append(current_coeffs)
-                        current_coeffs = []
+                        current_coeffs = {}
                     mo_energies.append(_parse_float(mline.split("=")[1].strip()))
                 elif mline.startswith("Spin="):
                     mo_spins.append(mline.split("=")[1].strip())
@@ -321,7 +321,7 @@ def parse_molden(filepath: str | Path) -> GtoBasis:
                     mo_occupations.append(_parse_float(mline.split("=")[1].strip()))
                 elif mline and mline[0].isdigit():
                     parts = mline.split()
-                    current_coeffs.append(_parse_float(parts[1]))
+                    current_coeffs[int(parts[0]) - 1] = _parse_float(parts[1])
                 i += 1
             if current_coeffs:
                 mo_coeffs_list.append(current_coeffs)
@@ -389,7 +389,11 @@ def parse_molden(filepath: str | Path) -> GtoBasis:
 
     coords_arr = np.array(atom_coords)
     if mo_coeffs_list:
-        mo_coeff_arr = np.array(mo_coeffs_list, dtype=np.float64).T  # (nao, nmo)
+        nao = sum(_n_components(s.l, spherical.get(s.l, s.l <= 1)) for s in shells)
+        nao = max(nao, 1 + max(max(coeffs) for coeffs in mo_coeffs_list))
+        mo_coeff_arr = np.zeros((nao, len(mo_coeffs_list)), dtype=np.float64)
+        for mo_idx, coeffs in enumerate(mo_coeffs_list):
+            mo_coeff_arr[list(coeffs), mo_idx] = list(coeffs.values())
     else:
         mo_coeff_arr = np.zeros((0, 0), dtype=np.float64)
 
@@ -642,8 +646,12 @@ def eval_gto(
     grid_points: np.ndarray,
     spherical: dict[int, bool],
     prepared_cache: tuple[list[_PreparedShell], np.ndarray] | None = None,
+    mo_vec: np.ndarray | None = None,
 ) -> np.ndarray:
     """Evaluate all AO basis functions on grid_points. Returns (npoints, nao) float32.
+
+    With ``mo_vec`` (nao,), returns that single MO (npoints,) instead, without ever
+    storing the AO matrix.
 
     Uses precomputed norms, batched exp, shared centers, and screening.
     Pass prepared_cache (from prepare_gto_cache) to skip recomputing shell
@@ -659,19 +667,20 @@ def eval_gto(
     # Promote grid points to float32 so all arithmetic stays in float32
     gp = grid_points.astype(np.float32, copy=False)
 
-    # Displacements and squared distances for each unique center
-    dr_all = gp[np.newaxis, :, :] - centers[:, np.newaxis, :]  # (nc, npts, 3)
-    r2_all = np.sum(dr_all * dr_all, axis=2)  # (nc, npts)
-
     total_ao = sum(s.ncomp for s in prepared)
-    result = np.zeros((npts, total_ao), dtype=np.float32)
+    result = np.zeros(npts if mo_vec is not None else (npts, total_ao), dtype=np.float32)
 
     col = 0
+    current_center = None
     for shell in prepared:
         l = shell.l
         cidx = shell.center_idx
         ncomp = shell.ncomp
-        r2 = r2_all[cidx]
+        if cidx != current_center:
+            # Displacements and squared distances, shared by shells on the same center
+            current_center = cidx
+            dr = gp - centers[cidx]
+            r2 = np.sum(dr * dr, axis=1)
 
         # Screen using the most diffuse exponent
         alpha_min = shell.alphas.min()
@@ -684,10 +693,10 @@ def eval_gto(
 
         if n_active < npts:
             r2_active = r2[mask]
-            dr_active = dr_all[cidx, mask, :]
+            dr_active = dr[mask]
         else:
             r2_active = r2
-            dr_active = dr_all[cidx]
+            dr_active = dr
             mask = None
 
         # Vectorized contraction over primitives
@@ -704,7 +713,11 @@ def eval_gto(
                 f"(spherical={shell.spherical})"
             )
 
-        if mask is None:
+        if mo_vec is not None:
+            result[slice(None) if mask is None else mask] += radial * sum(
+                c * h for c, h in zip(mo_vec[col : col + ncomp], harmonics, strict=True)
+            )
+        elif mask is None:
             for m in range(ncomp):
                 result[:, col + m] = radial * harmonics[m]
         else:

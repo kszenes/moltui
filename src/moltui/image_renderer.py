@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 
 import numpy as np
 
 from .elements import Molecule
 from .isosurface import IsosurfaceMesh
+
+# World/view coordinates are right-handed (+x right, +y up, +z toward the viewer),
+# while the camera measures depth along +z away from the viewer. Without this flip
+# molecules are drawn as their mirror image.
+_VIEW_TO_CAMERA = np.diag([1.0, 1.0, -1.0])
 
 
 def rotation_matrix(rx: float, ry: float, rz: float) -> np.ndarray:
@@ -16,6 +24,49 @@ def rotation_matrix(rx: float, ry: float, rz: float) -> np.ndarray:
     Ry = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
     Rz = np.array([[cz, -sz, 0], [sz, cz, 0], [0, 0, 1]])
     return Rz @ Ry @ Rx
+
+
+def _nearest_fragments(px: np.ndarray, py: np.ndarray, z: np.ndarray) -> np.ndarray:
+    """Return a mask keeping only the nearest fragment of each pixel.
+
+    Few pixels are covered more than once, so only those are sorted by depth.
+    """
+    x0, y0 = int(px.min()), int(py.min())
+    width = int(px.max()) - x0 + 1
+    ids = (py - y0).astype(np.int64) * width + (px - x0)
+    size = (int(py.max()) - y0 + 1) * width
+    index = np.arange(len(ids))
+    owner = np.empty(size, dtype=np.int64)
+    owner[ids] = index
+    keep = owner[ids] == index
+    if keep.all():
+        return keep
+    contested_pixels = np.zeros(size, dtype=bool)
+    contested_pixels[ids[~keep]] = True
+    contested = np.flatnonzero(contested_pixels[ids])
+    order = contested[np.lexsort((z[contested], ids[contested]))]
+    first = np.r_[True, ids[order[1:]] != ids[order[:-1]]]
+    keep[order] = first
+    return keep
+
+
+def _split_lobes(mesh: IsosurfaceMesh) -> list[IsosurfaceMesh]:
+    """Split a mesh into its connected components."""
+    # Imported here because only exports need it and it slows down app startup.
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    if len(mesh.faces) == 0:
+        return []
+    n = len(mesh.vertices)
+    src = mesh.faces[:, [0, 1]].ravel()
+    dst = mesh.faces[:, [1, 2]].ravel()
+    graph = coo_matrix((np.ones(len(src), dtype=np.int8), (src, dst)), shape=(n, n))
+    _, labels = connected_components(graph, directed=False)
+    face_labels = labels[mesh.faces[:, 0]]
+    return [
+        replace(mesh, faces=mesh.faces[face_labels == label]) for label in np.unique(face_labels)
+    ]
 
 
 class ImageRenderer:
@@ -42,11 +93,13 @@ class ImageRenderer:
         self.atom_scale = 0.35
         self.bond_radius = 0.08
         self.bg_color = np.array(bg_color, dtype=np.uint8)
+        self.track_coverage = False  # fill `coverage` with per-pixel opacity
         self.clear()
 
     def clear(self):
         self.pixels = np.tile(self.bg_color, (self.height, self.width, 1))
         self.z_buf = np.full((self.height, self.width), float("inf"))
+        self.coverage: np.ndarray | None = None
 
     def _project(self, point: np.ndarray) -> tuple[float, float, float]:
         x, y, z = point
@@ -96,7 +149,7 @@ class ImageRenderer:
         norm_len = np.sqrt(dx * dx + dy * dy + dz * dz) + 1e-10
         nx = dx / norm_len
         ny = -dy / norm_len
-        nz = dz / norm_len
+        nz = -dz / norm_len  # toward the camera
 
         n_dot_l = np.maximum(
             0.0,
@@ -182,7 +235,7 @@ class ImageRenderer:
             0.0,
             cyl_nx_v * self.light_dir[0]
             + cyl_ny_v * self.light_dir[1]
-            + cyl_nz * self.light_dir[2],
+            - cyl_nz * self.light_dir[2],
         )
         intensity = np.minimum(1.0, self.ambient + (1.0 - self.ambient) * diffuse)
         # Broadcast to (n_steps, n_offsets)
@@ -228,22 +281,12 @@ class ImageRenderer:
             return
 
         # If multiple samples map to the same pixel, keep the nearest one.
-        # Fast path: when all pixels are unique, avoid the dedupe work.
-        pixel_ids = flat_py * self.width + flat_px
-        _, inverse, counts = np.unique(pixel_ids, return_inverse=True, return_counts=True)
-        if counts.max() > 1:
-            nearest_depth = np.full(counts.shape, np.inf, dtype=flat_pz.dtype)
-            np.minimum.at(nearest_depth, inverse, flat_pz)
-            nearest_mask = flat_pz <= (nearest_depth[inverse] + 1e-12)
-            nearest_idx = np.flatnonzero(nearest_mask)
-            nearest_groups = inverse[nearest_idx]
-            _, first_pos = np.unique(nearest_groups, return_index=True)
-            keep_idx = nearest_idx[first_pos]
-            flat_px = flat_px[keep_idx]
-            flat_py = flat_py[keep_idx]
-            flat_pz = flat_pz[keep_idx]
-            flat_int = flat_int[keep_idx]
-            is_first_half = is_first_half[keep_idx]
+        keep = _nearest_fragments(flat_px, flat_py, flat_pz)
+        flat_px = flat_px[keep]
+        flat_py = flat_py[keep]
+        flat_pz = flat_pz[keep]
+        flat_int = flat_int[keep]
+        is_first_half = is_first_half[keep]
 
         self.z_buf[flat_py, flat_px] = flat_pz
 
@@ -261,8 +304,88 @@ class ImageRenderer:
         centroid: np.ndarray,
         pan: tuple[float, float] = (0.0, 0.0),
     ):
-        if len(mesh.faces) == 0:
+        fragments = self._isosurface_fragments(mesh, rot, camera_distance, centroid, pan)
+        if fragments is None:
             return
+        px, py, z, rgb = fragments
+        self.z_buf[py, px] = z
+        self.pixels[py, px] = rgb
+
+    def render_transparent_isosurfaces(
+        self,
+        meshes: list[IsosurfaceMesh],
+        rot: np.ndarray,
+        camera_distance: float,
+        centroid: np.ndarray,
+        pan: tuple[float, float],
+        alpha: float,
+    ):
+        """Blend isosurfaces over the opaque scene, which must already be drawn.
+
+        Each lobe contributes only its nearest surface to a pixel, so its own folds
+        and shared triangle edges don't show up as seams.
+        """
+        lobes = [lobe for mesh in meshes for lobe in _split_lobes(mesh)]
+        # NumPy releases the GIL, and lobes only read the shared depth buffer.
+        with ThreadPoolExecutor(min(8, os.cpu_count() or 1)) as pool:
+            results = pool.map(
+                lambda lobe: self._isosurface_fragments(lobe, rot, camera_distance, centroid, pan),
+                lobes,
+            )
+            layers = [
+                (py.astype(np.int64) * self.width + px, z, rgb)
+                for px, py, z, rgb in (r for r in results if r is not None)
+            ]
+        if not layers:
+            return
+
+        pixels = self.pixels.reshape(-1, 3)
+        z_buf = self.z_buf.reshape(-1)
+        coverage = self.coverage.reshape(-1) if self.coverage is not None else None
+
+        def blend(ids: np.ndarray, z: np.ndarray, rgb: np.ndarray) -> None:
+            blended = (1.0 - alpha) * pixels[ids].astype(np.float32) + alpha * rgb
+            pixels[ids] = np.round(blended).astype(np.uint8)
+            z_buf[ids] = z
+            if coverage is not None:
+                coverage[ids] = alpha + (1.0 - alpha) * coverage[ids]
+
+        n_layers = np.zeros(len(z_buf), dtype=np.uint16)
+        for ids, _, _ in layers:
+            n_layers[ids] += 1
+        stacked = []
+        for ids, z, rgb in layers:
+            single = n_layers[ids] == 1
+            blend(ids[single], z[single], rgb[single])
+            stacked.append((ids[~single], z[~single], rgb[~single]))
+
+        # Only pixels where lobes overlap need sorting: blend the farthest lobe first.
+        ids, z, rgb = (np.concatenate(parts) for parts in zip(*stacked))
+        if len(ids) == 0:
+            return
+        order = np.lexsort((-z, ids))
+        ids, z, rgb = ids[order], z[order], rgb[order]
+        starts = np.flatnonzero(np.r_[True, ids[1:] != ids[:-1]])
+        depth_rank = np.arange(len(ids)) - np.repeat(starts, np.diff(np.r_[starts, len(ids)]))
+        for rank in range(depth_rank.max() + 1):
+            sel = depth_rank == rank
+            blend(ids[sel], z[sel], rgb[sel])
+
+    def _isosurface_fragments(
+        self,
+        mesh: IsosurfaceMesh,
+        rot: np.ndarray,
+        camera_distance: float,
+        centroid: np.ndarray,
+        pan: tuple[float, float],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+        """Shade the front faces that pass the depth test.
+
+        Returns (px, py, z, rgb) with one entry per covered pixel, or None if nothing
+        is visible.
+        """
+        if len(mesh.faces) == 0:
+            return None
 
         # Transform all vertices and normals at once
         transformed = (rot @ (mesh.vertices - centroid).T).T
@@ -289,22 +412,22 @@ class ImageRenderer:
         face_valid = valid_z[faces[:, 0]] & valid_z[faces[:, 1]] & valid_z[faces[:, 2]]
         faces = faces[face_valid]
         if len(faces) == 0:
-            return
+            return None
 
         # Gather projected vertices per face
         s0 = projected[faces[:, 0]]  # (M, 3)
         s1 = projected[faces[:, 1]]
         s2 = projected[faces[:, 2]]
 
-        # Vectorized backface cull
+        # Vectorized backface cull (`rot` includes the depth flip, which reverses winding)
         cross = (s1[:, 0] - s0[:, 0]) * (s2[:, 1] - s0[:, 1]) - (s1[:, 1] - s0[:, 1]) * (
             s2[:, 0] - s0[:, 0]
         )
-        front = cross > 0
+        front = cross < 0
         faces = faces[front]
         s0, s1, s2 = s0[front], s1[front], s2[front]
         if len(faces) == 0:
-            return
+            return None
 
         # Gather normals per face vertex
         n0 = rot_normals[faces[:, 0]]
@@ -330,7 +453,7 @@ class ImageRenderer:
         # Filter degenerate bboxes
         bbox_valid = (x_mins <= x_maxs) & (y_mins <= y_maxs)
         if not bbox_valid.any():
-            return
+            return None
         idx = np.where(bbox_valid)[0]
         s0, s1, s2 = s0[idx], s1[idx], s2[idx]
         n0, n1, n2 = n0[idx], n1[idx], n2[idx]
@@ -344,7 +467,7 @@ class ImageRenderer:
         )
         denom_valid = np.abs(denom) > 1e-10
         if not denom_valid.any():
-            return
+            return None
         filt = np.where(denom_valid)[0]
         s0, s1, s2 = s0[filt], s1[filt], s2[filt]
         n0, n1, n2 = n0[filt], n1[filt], n2[filt]
@@ -359,7 +482,7 @@ class ImageRenderer:
         n_pixels = widths * heights
         total_pixels = int(n_pixels.sum())
         if total_pixels == 0:
-            return
+            return None
 
         # Generate all candidate pixel coords (fully vectorized, no Python loop)
         face_idx = np.repeat(np.arange(n_faces, dtype=np.int32), n_pixels)
@@ -395,7 +518,7 @@ class ImageRenderer:
 
         inside = (w0 >= 0) & (w1 >= 0) & (w2 >= 0)
         if not inside.any():
-            return
+            return None
 
         # Filter to inside pixels and do z-test immediately
         px_i = all_x[inside]
@@ -413,7 +536,7 @@ class ImageRenderer:
 
         z_pass = tri_z < self.z_buf[py_i, px_i]
         if not z_pass.any():
-            return
+            return None
 
         px_f = px_i[z_pass]
         py_f = py_i[z_pass]
@@ -422,6 +545,10 @@ class ImageRenderer:
         w1_f = w1_i[z_pass]
         w2_f = w2_i[z_pass]
         tri_z_f = tri_z[z_pass]
+
+        keep = _nearest_fragments(px_f, py_f, tri_z_f)
+        px_f, py_f, fi_f, tri_z_f = px_f[keep], py_f[keep], fi_f[keep], tri_z_f[keep]
+        w0_f, w1_f, w2_f = w0_f[keep], w1_f[keep], w2_f[keep]
 
         # Interpolate normals and shade (only for z-passing pixels)
         inx = w0_f * n0[fi_f, 0] + w1_f * n1[fi_f, 0] + w2_f * n2[fi_f, 0]
@@ -448,19 +575,11 @@ class ImageRenderer:
         specular = np.power(n_dot_h, self.shininess) * self.specular_strength
         intensity = np.minimum(1.0, self.ambient + n_dot_l * self.diffuse_strength)
 
-        # Sort back-to-front so closest fragments are written last and win
-        order = np.argsort(-tri_z_f)
-        px_f = px_f[order]
-        py_f = py_f[order]
-        tri_z_f = tri_z_f[order]
-
-        # Write z-buffer and pixels
-        self.z_buf[py_f, px_f] = tri_z_f
         color = np.array(mesh.color, dtype=np.float32)
         shaded = np.minimum(
             255, color[None, :] * intensity[:, None] + 255 * specular[:, None]
         ).astype(np.uint8)
-        self.pixels[py_f, px_f] = shaded[order]
+        return px_f, py_f, tri_z_f, shaded
 
     @staticmethod
     def _highlight_color() -> tuple[int, int, int]:
@@ -586,10 +705,12 @@ class ImageRenderer:
         show_cell: bool = True,
         cell_dash: tuple[int, int] | None = None,
         cell_line_width: int = 1,
+        isosurface_alpha: float = 1.0,
     ):
         self.clear()
         if not molecule.atoms:
             return
+        rot = _VIEW_TO_CAMERA @ rot
 
         if molecule.lattice is not None:
             # Anchor on the unit-cell center so toggling ghost replication
@@ -601,7 +722,7 @@ class ImageRenderer:
         has_hl = len(hl) > 0
 
         # Render isosurfaces first (they go behind atoms/bonds via z-buffer)
-        if isosurfaces:
+        if isosurfaces and isosurface_alpha >= 1.0:
             for mesh in isosurfaces:
                 self.render_isosurface(mesh, rot, camera_distance, centroid, pan)
 
@@ -650,6 +771,13 @@ class ImageRenderer:
             color = self._highlight_color() if has_hl and i in hl else atom.element.cpk_color
             self.render_sphere(transformed[i], radius, color)
 
+        if self.track_coverage:
+            self.coverage = np.isfinite(self.z_buf).astype(np.float32)
+        if isosurfaces and isosurface_alpha < 1.0:
+            self.render_transparent_isosurfaces(
+                isosurfaces, rot, camera_distance, centroid, pan, isosurface_alpha
+            )
+
 
 def render_scene(
     width: int,
@@ -673,13 +801,23 @@ def render_scene(
     show_cell: bool = True,
     cell_dash: tuple[int, int] | None = None,
     cell_line_width: int = 1,
+    fov: float | None = None,
+    isosurface_alpha: float = 1.0,
+    transparent_bg: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Render with supersampling anti-aliasing.
 
     Returns (pixels, hit_mask) where pixels is (height, width, 3) uint8
     and hit_mask is (height, width) bool indicating which pixels were drawn.
+    With transparent_bg, pixels is (height, width, 4) RGBA and bg_color is ignored.
     """
-    r = ImageRenderer(width * ssaa, height * ssaa, bg_color=bg_color)
+    # Over black, blended colors come out premultiplied by their opacity.
+    r = ImageRenderer(
+        width * ssaa, height * ssaa, bg_color=(0, 0, 0) if transparent_bg else bg_color
+    )
+    r.track_coverage = transparent_bg
+    if fov is not None:
+        r.fov = fov
     if ambient is not None:
         r.ambient = ambient
     if diffuse is not None:
@@ -704,11 +842,26 @@ def render_scene(
         show_cell=show_cell,
         cell_dash=cell_dash,
         cell_line_width=cell_line_width,
+        isosurface_alpha=isosurface_alpha,
     )
     hit = np.isfinite(r.z_buf)
-    if ssaa == 1:
+    if ssaa == 1 and not transparent_bg:
         return r.pixels, hit
     # Box-filter downsample
-    downsampled = r.pixels.reshape(height, ssaa, width, ssaa, 3).mean(axis=(1, 3)).astype(np.uint8)
-    hit_down = hit.reshape(height, ssaa, width, ssaa).any(axis=(1, 3))
+    total = np.zeros((height, width, 3), dtype=np.uint16)
+    hit_down = np.zeros((height, width), dtype=bool)
+    for dy in range(ssaa):
+        for dx in range(ssaa):
+            total += r.pixels[dy::ssaa, dx::ssaa]
+            hit_down |= hit[dy::ssaa, dx::ssaa]
+    if r.coverage is not None:
+        opacity = np.zeros((height, width, 1), dtype=np.float32)
+        for dy in range(ssaa):
+            for dx in range(ssaa):
+                opacity[..., 0] += r.coverage[dy::ssaa, dx::ssaa]
+        color = np.minimum(255, total / np.maximum(opacity, 1e-6))
+        alpha = opacity * 255 / ssaa**2
+        rgba = np.concatenate([color, alpha], axis=2)
+        return np.round(rgba).astype(np.uint8), hit_down
+    downsampled = (total // ssaa**2).astype(np.uint8)
     return downsampled, hit_down

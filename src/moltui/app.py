@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
@@ -17,14 +17,16 @@ from textual.binding import Binding
 from textual.containers import Horizontal
 from textual.css.query import NoMatches
 from textual.events import Key
+from textual.markup import escape
 from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import DataTable, Footer, Header, RadioSet, TabbedContent
 
 from .elements import Molecule
+from .export_dialog import EXPORT_BAR_HEIGHT, ExportDialog
 from .geometry_panel import GeometryPanel
 from .image_renderer import render_scene, rotation_matrix
-from .isosurface import IsosurfaceMesh, extract_isosurfaces
+from .isosurface import COLOR_NEGATIVE, COLOR_POSITIVE, IsosurfaceMesh, extract_isosurfaces
 from .mo_panel import MOPanel
 from .normal_mode_panel import NormalModePanel
 from .parsers import (
@@ -34,7 +36,7 @@ from .parsers import (
     parse_orca_hess_data,
     parse_xyz_trajectory,
 )
-from .visual_panel import Slider, Toggle, VisualPanel
+from .visual_panel import DEFAULT_EXPORT_OPACITY, Slider, Toggle, VisualPanel
 
 # Braille dot positions: each cell is 2 wide x 4 tall
 # Bit layout for Unicode braille (U+2800 + bits):
@@ -74,7 +76,6 @@ _PANEL_NAV_DEBOUNCE_SEC = 0.06
 
 class ExportRenderKwargs(TypedDict):
     ssaa: int
-    pan: tuple[float, float]
     licorice: bool
     vdw: bool
     ambient: float
@@ -87,22 +88,97 @@ class ExportRenderKwargs(TypedDict):
     cell_line_width: int
 
 
+# Terminal lighting is bright so shapes stay readable in braille. Exports use more
+# contrast and tighter highlights, except for values the user has changed.
+_VIEW_LIGHTING = {"ambient": 0.50, "diffuse": 0.60, "specular": 0.40, "shininess": 32.0}
+_EXPORT_LIGHTING = {"ambient": 0.31, "diffuse": 0.72, "specular": 0.75, "shininess": 250.0}
+_EXPORT_LOBE_COLORS = {COLOR_POSITIVE: (255, 128, 0), COLOR_NEGATIVE: (5, 97, 171)}
+_EXPORT_CARBON_ON_LIGHT = (80, 80, 80)
+_EXPORT_GRID_SHAPE = (120, 120, 120)
+_EXPORT_SIZE = (1600, 1200)
+_EXPORT_MARGIN = 0.08
+# A distant camera with a matching field of view is effectively orthographic.
+_EXPORT_CAMERA_DISTANCE = 400.0
+
+
 def _export_render_kwargs(view: "MoleculeView") -> ExportRenderKwargs:
     """Build export-time renderer settings from current view state."""
+
+    def lighting(name: str) -> float:
+        value = getattr(view, name)
+        return _EXPORT_LIGHTING[name] if np.isclose(value, _VIEW_LIGHTING[name]) else value
+
     return {
-        "ssaa": 2,
-        "pan": (view.pan_x, view.pan_y),
+        "ssaa": 3,
         "licorice": view.licorice,
         "vdw": view.vdw,
-        "ambient": view.ambient,
-        "diffuse": view.diffuse,
-        "specular": view.specular,
-        "shininess": view.shininess,
+        "ambient": lighting("ambient"),
+        "diffuse": lighting("diffuse"),
+        "specular": lighting("specular"),
+        "shininess": lighting("shininess"),
         "atom_scale": view.atom_scale,
         "bond_radius": view.bond_radius,
         "cell_dash": (5, 3),
         "cell_line_width": 2,
     }
+
+
+def _export_camera(
+    view: "MoleculeView",
+    mol: Molecule,
+    isosurfaces: list[IsosurfaceMesh] | None,
+    show_cell: bool,
+    size: tuple[int, int],
+) -> tuple[float, tuple[float, float]]:
+    """Return (fov, pan) for an export seen from _EXPORT_CAMERA_DISTANCE.
+
+    The scene is fitted to the image, unless the user zoomed or panned: then the
+    framing they chose is kept.
+    """
+    if view.camera_distance != view.fit_distance or view.pan_x or view.pan_y:
+        zoom = 1.5 / view.camera_distance
+        return zoom * _EXPORT_CAMERA_DISTANCE, (view.pan_x, view.pan_y)
+
+    if mol.lattice is not None:
+        centroid = 0.5 * mol.lattice.sum(axis=0)
+    else:
+        centroid = mol.center()
+
+    def project(points: np.ndarray) -> np.ndarray:
+        return ((points - centroid) @ view.rot_matrix.T)[:, :2]
+
+    if view.licorice:
+        radii = np.full(len(mol.atoms), view.bond_radius)
+    elif view.vdw:
+        radii = np.array([a.element.vdw_radius * view.atom_scale for a in mol.atoms])
+    else:
+        radii = np.array([a.element.covalent_radius * view.atom_scale for a in mol.atoms])
+    atoms = project(np.array([a.position for a in mol.atoms]))
+    points = [atoms - radii[:, None], atoms + radii[:, None]]
+    points += [project(mesh.vertices) for mesh in isosurfaces or []]
+    if show_cell and mol.lattice is not None:
+        corners = np.array(np.meshgrid([0, 1], [0, 1], [0, 1])).reshape(3, -1).T
+        points.append(project(corners @ mol.lattice))
+
+    low = np.min([p.min(axis=0) for p in points], axis=0)
+    high = np.max([p.max(axis=0) for p in points], axis=0)
+    half = (high - low) / 2
+    center = (high + low) / 2
+    aspect = np.array(size) / min(size)
+    # The cap keeps a lone atom from being blown up to full frame.
+    zoom = min(2.0, (1.0 - _EXPORT_MARGIN) * float((aspect / half).min()))
+    return zoom * _EXPORT_CAMERA_DISTANCE, (-float(center[0]), -float(center[1]))
+
+
+def _darken_carbons(mol: Molecule) -> Molecule:
+    """Make carbon stand out on a light background."""
+    atoms = [
+        replace(a, element=replace(a.element, cpk_color=_EXPORT_CARBON_ON_LIGHT))
+        if a.element.symbol == "C"
+        else a
+        for a in mol.atoms
+    ]
+    return Molecule(atoms=atoms, bonds=mol.bonds, lattice=mol.lattice)
 
 
 def _build_view_render_scene(
@@ -167,6 +243,7 @@ def _position_key(position: np.ndarray) -> tuple[int, int, int]:
 class TrajectoryData:
     frames: np.ndarray  # (n_frames, n_atoms, 3)
     frame_index: int = 0
+    lattices: np.ndarray | None = None  # (n_frames, 3, 3) when the cell changes
 
 
 @dataclass
@@ -200,8 +277,9 @@ class MoleculeView(Widget):
         super().__init__()
         self.molecule: Molecule | None = None
         self.isosurfaces: list[IsosurfaceMesh] = []
-        self.rot_matrix = rotation_matrix(-0.2, -0.5, 0.0)
+        self.rot_matrix = rotation_matrix(0.2, 0.5, 0.0)
         self.camera_distance = 4.0
+        self.fit_distance = 4.0  # camera distance before any user zoom
         self.show_bonds = True
         self.show_cell = True
         self.show_replication = True
@@ -213,14 +291,15 @@ class MoleculeView(Widget):
         self.highlighted_atoms: set[int] = set()
         self.highlighted_display_positions: set[tuple[int, int, int]] = set()
         self.show_atom_numbers = False
+        self.export_preview = False  # show the export's framing instead of the live camera
         self.licorice = False
         self.vdw = False
         self.atom_scale = 0.35
         self.bond_radius = 0.08
-        self.ambient = 0.50
-        self.diffuse = 0.60
-        self.specular = 0.40
-        self.shininess = 32.0
+        self.ambient = _VIEW_LIGHTING["ambient"]
+        self.diffuse = _VIEW_LIGHTING["diffuse"]
+        self.specular = _VIEW_LIGHTING["specular"]
+        self.shininess = _VIEW_LIGHTING["shininess"]
         self._cached_strips: list[Strip] = []
         self._cached_size: tuple[int, int] = (0, 0)
 
@@ -229,9 +308,13 @@ class MoleculeView(Widget):
     ) -> None:
         self.molecule = molecule
         self.isosurfaces = isosurfaces or []
-        mol_radius = molecule.radius()
-        self.camera_distance = max(4.0, mol_radius * 3.0)
+        self.fit_camera()
         self._invalidate_cache()
+
+    def fit_camera(self) -> None:
+        if self.molecule is not None:
+            self.fit_distance = max(4.0, self.molecule.radius() * 3.0)
+            self.camera_distance = self.fit_distance
 
     def _clamp_pan(self) -> None:
         if self.molecule is None:
@@ -258,6 +341,17 @@ class MoleculeView(Widget):
             return self._cached_strips[y]
         return Strip.blank(w)
 
+    def _export_frame(self, cols: int, rows: int) -> tuple[int, int, int, int] | None:
+        """Largest export-shaped area above the export bar: (left, top, cols, rows) in cells."""
+        rows -= max(0, self.region.bottom - (self.screen.size.height - EXPORT_BAR_HEIGHT))
+        aspect = _EXPORT_SIZE[0] / _EXPORT_SIZE[1]
+        # One cell on each side is for the outline. A cell is 2 dots wide and 4 high.
+        frame_rows = min(rows - 2, int((cols - 2) / (2 * aspect)))
+        if frame_rows < 1:
+            return None
+        frame_cols = round(frame_rows * 2 * aspect)
+        return (cols - frame_cols) // 2, (rows - frame_rows) // 2, frame_cols, frame_rows
+
     def _rebuild(self, cols: int, rows: int) -> None:
         self._cached_size = (cols, rows)
 
@@ -273,7 +367,15 @@ class MoleculeView(Widget):
 
         mol, isos, show_cell = _build_view_render_scene(self)
         hl: set[int] | None = None
-        if self.highlighted_display_positions:
+        frame = self._export_frame(cols, rows) if self.export_preview else None
+        size = (px_w, px_h)
+        distance = self.camera_distance
+        fov, pan = None, (self.pan_x, self.pan_y)
+        if frame is not None:
+            size = (frame[2] * 2, frame[3] * 4)
+            distance = _EXPORT_CAMERA_DISTANCE
+            fov, pan = _export_camera(self, mol, isos, show_cell, _EXPORT_SIZE)
+        elif self.highlighted_display_positions:
             hl_set = {
                 idx
                 for idx, atom in enumerate(mol.atoms)
@@ -283,15 +385,15 @@ class MoleculeView(Widget):
         elif self.highlighted_atoms:
             hl = self.highlighted_atoms
         pixels, hit = render_scene(
-            px_w,
-            px_h,
+            *size,
             mol,
             rot,
-            self.camera_distance,
+            distance,
             bg_color=bg,
             isosurfaces=isos,
             ssaa=1,
-            pan=(self.pan_x, self.pan_y),
+            pan=pan,
+            fov=fov,
             highlighted_atoms=hl,
             licorice=self.licorice,
             vdw=self.vdw,
@@ -303,6 +405,26 @@ class MoleculeView(Widget):
             bond_radius=self.bond_radius,
             show_cell=show_cell,
         )
+
+        # Characters drawn over the image: atom numbers or the export outline
+        label_cells: dict[tuple[int, int], tuple[str, Style]] = {}
+        if frame is not None:
+            left, top, frame_cols, frame_rows = frame
+            area = np.s_[top * 4 : (top + frame_rows) * 4, left * 2 : (left + frame_cols) * 2]
+            frame_pixels, frame_hit = pixels, hit
+            pixels = np.full((px_h, px_w, 3), bg, dtype=np.uint8)
+            hit = np.zeros((px_h, px_w), dtype=bool)
+            pixels[area], hit[area] = frame_pixels, frame_hit
+
+            outline = Style(color="rgb(128,128,128)", bgcolor=f"rgb({bg[0]},{bg[1]},{bg[2]})")
+            right, bottom = left + frame_cols, top + frame_rows
+            for c in range(left, right):
+                label_cells[(top - 1, c)] = label_cells[(bottom, c)] = ("─", outline)
+            for r in range(top, bottom):
+                label_cells[(r, left - 1)] = label_cells[(r, right)] = ("│", outline)
+            corners = {(top - 1, left - 1): "┌", (top - 1, right): "┐"}
+            corners |= {(bottom, left - 1): "└", (bottom, right): "┘"}
+            label_cells.update({cell: (ch, outline) for cell, ch in corners.items()})
 
         blocks = pixels.reshape(rows, 4, cols, 2, 3)
         is_on = hit.reshape(rows, 4, cols, 2)
@@ -324,8 +446,7 @@ class MoleculeView(Widget):
         bg_style = Style(bgcolor=f"rgb({bg[0]},{bg[1]},{bg[2]})")
 
         # Compute atom number label positions if enabled
-        label_cells: dict[tuple[int, int], tuple[str, Style]] = {}
-        if self.show_atom_numbers and self.molecule is not None:
+        if self.show_atom_numbers and frame is None:
             fov = 1.5
             scale = min(px_w, px_h) / 2
             # Match the renderer's centroid: cell center when periodic, else mean.
@@ -345,7 +466,7 @@ class MoleculeView(Widget):
                 pos = rot @ (atom.position - centroid)
                 pos[0] += self.pan_x
                 pos[1] += self.pan_y
-                pos[2] += self.camera_distance
+                pos[2] = self.camera_distance - pos[2]
                 if pos[2] <= 0.1:
                     continue
                 sx = px_w / 2 + pos[0] * fov / pos[2] * scale
@@ -476,9 +597,13 @@ class MoltuiApp(App):
         self.current_mo = current_mo
         self._cube_data: CubeData | None = None
         self.isovalue: float = 0.05
+        self.export_opacity: float = DEFAULT_EXPORT_OPACITY
+        self.transparent_export = True
+        self.dark_export = False
         self._mo_switch_timer = None
         self._mo_pending = False
         self._mo_switch_task: asyncio.Task[None] | None = None
+        self._export_task: asyncio.Task[None] | None = None
         self.trajectory_data = trajectory_data
         self.normal_mode_data = normal_mode_data
         self._startup_toast: str | None = None
@@ -615,6 +740,8 @@ class MoltuiApp(App):
             if not self._panel_is_open():
                 return False
         if action in ("tab_forward", "tab_backward"):
+            if len(self.screen_stack) > 1:  # a dialog is open
+                return False
             geom = self.query_one(GeometryPanel)
             if not geom.has_class("visible"):
                 return False
@@ -700,6 +827,7 @@ class MoltuiApp(App):
             atom_scale=view.atom_scale,
             bond_radius=view.bond_radius,
             isovalue=self.isovalue,
+            export_opacity=self.export_opacity,
             has_isosurfaces=bool(self._isosurfaces),
             has_normal_modes=self._has_normal_modes,
             has_trajectory=self._has_trajectory,
@@ -722,6 +850,10 @@ class MoltuiApp(App):
         recompute_bonds = False
         if self._view_mode == _VIEW_GEOMETRY and self.trajectory_data is not None:
             coords = self.trajectory_data.frames[self.trajectory_data.frame_index]
+            if self.trajectory_data.lattices is not None:
+                self.molecule.lattice = self.trajectory_data.lattices[
+                    self.trajectory_data.frame_index
+                ]
             recompute_bonds = True
         elif self._view_mode == _VIEW_NORMAL and self.normal_mode_data is not None:
             mode = self.normal_mode_data.mode_vectors[self.normal_mode_data.mode_index]
@@ -809,7 +941,7 @@ class MoltuiApp(App):
             view.pan_y -= view.camera_distance * 0.05
             view._clamp_pan()
         else:
-            view.rot_matrix = rotation_matrix(-0.1, 0, 0) @ view.rot_matrix
+            view.rot_matrix = rotation_matrix(0.1, 0, 0) @ view.rot_matrix
         view._invalidate_cache()
 
     def action_rotate_down(self) -> None:
@@ -818,7 +950,7 @@ class MoltuiApp(App):
             view.pan_y += view.camera_distance * 0.05
             view._clamp_pan()
         else:
-            view.rot_matrix = rotation_matrix(0.1, 0, 0) @ view.rot_matrix
+            view.rot_matrix = rotation_matrix(-0.1, 0, 0) @ view.rot_matrix
         view._invalidate_cache()
 
     def action_rotate_left(self) -> None:
@@ -827,7 +959,7 @@ class MoltuiApp(App):
             view.pan_x += view.camera_distance * 0.05
             view._clamp_pan()
         else:
-            view.rot_matrix = rotation_matrix(0, 0.1, 0) @ view.rot_matrix
+            view.rot_matrix = rotation_matrix(0, -0.1, 0) @ view.rot_matrix
         view._invalidate_cache()
 
     def action_rotate_right(self) -> None:
@@ -836,7 +968,7 @@ class MoltuiApp(App):
             view.pan_x -= view.camera_distance * 0.05
             view._clamp_pan()
         else:
-            view.rot_matrix = rotation_matrix(0, -0.1, 0) @ view.rot_matrix
+            view.rot_matrix = rotation_matrix(0, 0.1, 0) @ view.rot_matrix
         view._invalidate_cache()
 
     def action_rotate_cw(self) -> None:
@@ -939,14 +1071,13 @@ class MoltuiApp(App):
 
     def action_reset_view(self) -> None:
         view = self.query_one(MoleculeView)
-        view.rot_matrix = rotation_matrix(-0.2, -0.5, 0.0)
+        view.rot_matrix = rotation_matrix(0.2, 0.5, 0.0)
         view.pan_x = 0.0
         view.pan_y = 0.0
         view.pan_mode = False
         view.highlighted_atoms = set()
         view.highlighted_display_positions = set()
-        if view.molecule:
-            view.camera_distance = max(4.0, view.molecule.radius() * 3.0)
+        view.fit_camera()
         view._invalidate_cache()
 
     def action_toggle_playback(self) -> None:
@@ -991,30 +1122,84 @@ class MoltuiApp(App):
         view = self.query_one(MoleculeView)
         if view.molecule is None:
             return
-        self.notify("Exporting PNG...", timeout=2)
-        asyncio.create_task(self._export_png_async())
+        # Hold the current frame while the dialog is open.
+        was_playing = self._is_playing
+        self._stop_playback()
+        view.export_preview = True
+        view._invalidate_cache()
 
-    async def _export_png_async(self) -> None:
+        def on_close(out_path: Path | None) -> None:
+            view.export_preview = False
+            view._invalidate_cache()
+            if out_path is not None:
+                self.notify("Exporting PNG...", timeout=2)
+                self._export_task = asyncio.create_task(self._run_export(out_path))
+            if was_playing:
+                self._start_playback()
+
+        self.push_screen(ExportDialog(self._default_export_path()), on_close)
+
+    def _default_export_path(self) -> Path:
+        path = Path(self.filepath)
+        mo_label = f".{self.current_mo + 1:03d}" if self.orbital_data is not None else ""
+        return path.parent / f"{path.stem}{mo_label}.png"
+
+    async def _run_export(self, out_path: Path) -> None:
+        try:
+            await self._export_async(out_path)
+        except Exception as exc:  # a background task would otherwise fail silently
+            self.notify(f"Export failed: {escape(str(exc))}", severity="error", timeout=8)
+
+    def _export_isosurfaces(
+        self, shown: list[IsosurfaceMesh], mo_idx: int, isovalue: float
+    ) -> list[IsosurfaceMesh]:
+        """Rebuild the displayed isosurfaces at export quality."""
+        cube_data = self._cube_data
+        if cube_data is None and self.orbital_data is not None and self.orbital_data.n_mos > 0:
+            from .molden import evaluate_mo
+
+            cube_data = evaluate_mo(
+                self.orbital_data, mo_idx, grid_shape=_EXPORT_GRID_SHAPE, cache_aos=False
+            )
+        if cube_data is not None:
+            shown = extract_isosurfaces(cube_data, isovalue=isovalue, smooth_normals=True)
+        return [replace(m, color=_EXPORT_LOBE_COLORS.get(m.color, m.color)) for m in shown]
+
+    async def _export_async(self, out_path: Path) -> None:
         view = self.query_one(MoleculeView)
         if view.molecule is None:
             return
 
+        # Read all view state up front: it may change while the export runs.
         mol, isos, show_cell = _build_view_render_scene(view)
-
-        export_w, export_h = 1600, 1200
-        bg = (0, 0, 0) if view.dark_bg else (255, 255, 255)
+        rot = view.rot_matrix
+        dark = self.dark_export
+        bg = (0, 0, 0) if dark else (255, 255, 255)
+        opacity = self.export_opacity
+        transparent = self.transparent_export
+        mo_idx = self.current_mo
+        isovalue = self.isovalue
+        render_kwargs = _export_render_kwargs(view)
+        fov, pan = _export_camera(view, mol, isos, show_cell, _EXPORT_SIZE)
+        if not dark:
+            mol = _darken_carbons(mol)
+        if isos:
+            isos = await asyncio.to_thread(self._export_isosurfaces, isos, mo_idx, isovalue)
 
         pixels, _ = await asyncio.to_thread(
             render_scene,
-            export_w,
-            export_h,
+            *_EXPORT_SIZE,
             mol,
-            view.rot_matrix,
-            view.camera_distance,
+            rot,
+            _EXPORT_CAMERA_DISTANCE,
             bg_color=bg,
             isosurfaces=isos,
             show_cell=show_cell,
-            **_export_render_kwargs(view),
+            pan=pan,
+            fov=fov,
+            isosurface_alpha=opacity,
+            transparent_bg=transparent,
+            **render_kwargs,
         )
 
         try:
@@ -1022,16 +1207,8 @@ class MoltuiApp(App):
         except ImportError:
             self.notify("Pillow required: pip install Pillow", timeout=3)
             return
-
-        stem = Path(self.filepath).stem
-        if self.orbital_data is not None:
-            mo_label = f".{self.current_mo + 1:03d}"
-        else:
-            mo_label = ""
-        out_path = Path(self.filepath).parent / f"{stem}{mo_label}.png"
-        img = Image.fromarray(pixels)
-        await asyncio.to_thread(img.save, str(out_path))
-        self.notify(f"Saved {out_path}", timeout=3)
+        await asyncio.to_thread(Image.fromarray(pixels).save, str(out_path))
+        self.notify(f"Saved {escape(str(out_path))}", timeout=3)
 
     def on_unmount(self) -> None:
         self._stop_playback()
@@ -1112,6 +1289,8 @@ class MoltuiApp(App):
         self._move_active_table_by(-1)
 
     def on_key(self, event: Key) -> None:
+        if len(self.screen_stack) > 1:  # a dialog is open
+            return
         # Ensure table navigation keys work while DataTable has focus.
         if event.key not in ("n", "p", "d", "u", "ctrl+d", "ctrl+u", "g", "G"):
             return
@@ -1352,7 +1531,20 @@ class MoltuiApp(App):
             view.isosurfaces = self._isosurfaces
             view._invalidate_cache()
         elif self.orbital_data is not None and self.orbital_data.n_mos > 0:
-            self._switch_mo()
+            self._debounced_switch_mo()
+
+    def on_visual_panel_export_opacity_changed(
+        self, event: VisualPanel.ExportOpacityChanged
+    ) -> None:
+        self.export_opacity = event.export_opacity
+
+    def on_visual_panel_transparent_export_changed(
+        self, event: VisualPanel.TransparentExportChanged
+    ) -> None:
+        self.transparent_export = event.transparent
+
+    def on_visual_panel_dark_export_changed(self, event: VisualPanel.DarkExportChanged) -> None:
+        self.dark_export = event.dark
 
     def on_visual_panel_lighting_changed(self, event: VisualPanel.LightingChanged) -> None:
         view = self.query_one(MoleculeView)
@@ -1750,7 +1942,7 @@ def run():
         elif filetype == "xyz":
             traj = parse_xyz_trajectory(filepath)
             molecule = traj.molecule
-            trajectory_data = TrajectoryData(frames=traj.frames)
+            trajectory_data = TrajectoryData(frames=traj.frames, lattices=traj.lattices)
         elif filetype == "trexio":
             molecule, orbital_data, isosurfaces, current_mo, trexio_toast = (
                 _prepare_trexio_cli_session(filepath)
@@ -1770,6 +1962,10 @@ def run():
         app._cube_data = cube_data_for_app
         if filetype == "trexio":
             app._startup_toast = trexio_toast
+        elif cube_data_for_app is not None and cube_data_for_app.n_datasets > 1:
+            app._startup_toast = (
+                f"Cube file holds {cube_data_for_app.n_datasets} datasets; showing the first"
+            )
         app.run()
     except ValueError as exc:
         import sys

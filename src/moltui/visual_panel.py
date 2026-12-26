@@ -6,6 +6,8 @@ from textual.message import Message
 from textual.widget import Widget
 from textual.widgets import Label, RadioButton, RadioSet, Static
 
+DEFAULT_EXPORT_OPACITY = 0.85
+
 
 class _NavRadioSet(RadioSet):
     """RadioSet where tab/shift+tab cycle and activate options."""
@@ -194,6 +196,21 @@ class VisualPanel(Widget):
             super().__init__()
             self.isovalue = isovalue
 
+    class ExportOpacityChanged(Message):
+        def __init__(self, export_opacity: float) -> None:
+            super().__init__()
+            self.export_opacity = export_opacity
+
+    class TransparentExportChanged(Message):
+        def __init__(self, transparent: bool) -> None:
+            super().__init__()
+            self.transparent = transparent
+
+    class DarkExportChanged(Message):
+        def __init__(self, dark: bool) -> None:
+            super().__init__()
+            self.dark = dark
+
     class VibrationSpeedChanged(Message):
         def __init__(self, phase_step: float) -> None:
             super().__init__()
@@ -230,6 +247,7 @@ class VisualPanel(Widget):
         atom_scale: float,
         bond_radius: float,
         isovalue: float = 0.05,
+        export_opacity: float = DEFAULT_EXPORT_OPACITY,
         has_isosurfaces: bool = False,
         has_trajectory: bool = False,
         has_normal_modes: bool = False,
@@ -253,6 +271,7 @@ class VisualPanel(Widget):
                 atom_scale=atom_scale,
                 bond_radius=bond_radius,
                 isovalue=isovalue,
+                export_opacity=export_opacity,
                 vibrational_phase_step=vibrational_phase_step,
                 trajectory_fps=trajectory_fps,
                 show_cell=show_cell,
@@ -268,6 +287,7 @@ class VisualPanel(Widget):
         atom_scale: float,
         bond_radius: float,
         isovalue: float = 0.05,
+        export_opacity: float = DEFAULT_EXPORT_OPACITY,
         vibrational_phase_step: float = 0.30,
         trajectory_fps: float = 12.0,
         show_cell: bool = True,
@@ -287,6 +307,7 @@ class VisualPanel(Widget):
         self.query_one("#slider-specular", Slider).value = specular
         self.query_one("#slider-shininess", Slider).value = shininess
         self.query_one("#slider-isovalue", Slider).value = isovalue
+        self.query_one("#slider-export-opacity", Slider).value = export_opacity
         self.query_one("#slider-vibrational-speed", Slider).value = vibrational_phase_step
         self.query_one("#slider-trajectory-speed", Slider).value = trajectory_fps
         self.query_one("#checkbox-show-cell", Toggle).value = show_cell
@@ -323,6 +344,13 @@ class VisualPanel(Widget):
             step=0.005,
             decimals=3,
             id="slider-isovalue",
+        )
+        yield Slider(
+            "Export opacity",
+            value=DEFAULT_EXPORT_OPACITY,
+            min_val=0.10,
+            max_val=1.0,
+            id="slider-export-opacity",
         )
         yield Label("Style")
         with _NavRadioSet():
@@ -375,6 +403,9 @@ class VisualPanel(Widget):
             step=4.0,
             id="slider-shininess",
         )
+        yield Label("Export")
+        yield Toggle("Transparent bg", value=True, id="checkbox-transparent-export")
+        yield Toggle("Dark style", id="checkbox-dark-export")
         yield Static(
             "n/p nav; (shift-)tab toggle",
             id="visual-help",
@@ -386,6 +417,7 @@ class VisualPanel(Widget):
         self.query_one("#label-sizes", Label).display = True
         self.query_one("#label-isovalue", Label).display = self._has_isosurfaces
         self.query_one("#slider-isovalue", Slider).display = self._has_isosurfaces
+        self.query_one("#slider-export-opacity", Slider).display = self._has_isosurfaces
         self.query_one("#slider-vibrational-speed", Slider).display = self._has_normal_modes
         self.query_one("#slider-trajectory-speed", Slider).display = self._has_trajectory
         self.query_one("#label-animation", Label).display = (
@@ -403,11 +435,17 @@ class VisualPanel(Widget):
     def on_toggle_changed(self, event: Toggle.Changed) -> None:
         if event.toggle.id == "checkbox-show-cell":
             self.post_message(self.CellChanged(bool(event.value)))
+        elif event.toggle.id == "checkbox-transparent-export":
+            self.post_message(self.TransparentExportChanged(bool(event.value)))
+        elif event.toggle.id == "checkbox-dark-export":
+            self.post_message(self.DarkExportChanged(bool(event.value)))
 
     def on_slider_changed(self, event: Slider.Changed) -> None:
         sid = event.slider.id or ""
         if sid == "slider-isovalue":
             self.post_message(self.IsovalueChanged(event.value))
+        elif sid == "slider-export-opacity":
+            self.post_message(self.ExportOpacityChanged(event.value))
         elif sid == "slider-vibrational-speed":
             self.post_message(self.VibrationSpeedChanged(event.value))
         elif sid == "slider-trajectory-speed":

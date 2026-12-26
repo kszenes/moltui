@@ -10,6 +10,8 @@ import pytest
 
 from moltui.elements import Atom, Molecule, get_element
 from moltui.image_renderer import ImageRenderer, render_scene, rotation_matrix
+from moltui.isosurface import IsosurfaceMesh, extract_isosurfaces
+from moltui.parsers import CubeData
 
 # --- rotation_matrix ---
 
@@ -385,3 +387,63 @@ def test_render_xyz_smoke(tmp_path: Path):
         pixels, hit = render_scene(32, 24, mol, rot, cam, ssaa=1)
         assert pixels.shape == (24, 32, 3)
         assert hit.any()
+
+
+# --- view handedness and headlight-side shading ---
+
+
+def _single_atom(symbol: str, position: tuple[float, float, float]) -> Molecule:
+    return Molecule(atoms=[Atom(get_element(symbol), np.array(position))], bonds=[])
+
+
+class TestViewHandedness:
+    """With +x right and +y up, +z must point at the viewer or molecules appear mirrored."""
+
+    def test_atom_with_larger_z_is_in_front(self):
+        front = Atom(get_element("O"), np.array([0.0, 0.0, 2.0]))
+        back = Atom(get_element("N"), np.array([0.0, 0.0, -2.0]))
+        mol = Molecule(atoms=[back, front], bonds=[])
+        pixels, _ = render_scene(101, 101, mol, np.eye(3), 12.0, ssaa=1)
+        r, _, b = pixels[50, 50].astype(int)
+        assert r > b  # red oxygen hides blue nitrogen
+
+    def test_isosurface_with_larger_z_is_in_front(self):
+        def sphere(z: float, color: tuple[int, int, int]) -> IsosurfaceMesh:
+            grid = np.linspace(-1.0, 1.0, 21)
+            x, y, zz = np.meshgrid(grid, grid, grid, indexing="ij")
+            cube = CubeData(
+                molecule=_single_atom("H", (0, 0, 0)),
+                origin=np.array([-1.0, -1.0, -1.0]),
+                axes=np.eye(3) * 0.1,
+                n_points=(21, 21, 21),
+                data=0.5 - np.sqrt(x**2 + y**2 + zz**2),
+            )
+            mesh = next(m for m in extract_isosurfaces(cube, isovalue=0.01) if m.color[0] > 200)
+            mesh.vertices = mesh.vertices + np.array([0.0, 0.0, z])
+            mesh.color = color
+            return mesh
+
+        mol = _single_atom("H", (0, 0, 0))
+        meshes = [sphere(1.5, (255, 0, 0)), sphere(-1.5, (0, 0, 255))]
+        pixels, hit = render_scene(
+            101, 101, mol, np.eye(3), 8.0, ssaa=1, isosurfaces=meshes, specular=0.0
+        )
+        assert hit[50, 50]
+        assert pixels[50, 50, 0] > pixels[50, 50, 2]
+        # The near cap is drawn, not the inside of the far one: it is lit from above.
+        ys = np.where(pixels[:, 50, 0] > 0)[0]
+        assert pixels[ys[1], 50, 0] > pixels[ys[-2], 50, 0]
+
+
+class TestAtomAndBondLighting:
+    def test_sphere_facing_viewer_is_lit(self):
+        r = ImageRenderer(101, 101)
+        r.render_sphere(np.array([0.0, 0.0, 5.0]), 1.0, (200, 200, 200))
+        assert r.pixels[50, 50, 0] > 200 * r.ambient * 1.5
+
+    def test_bond_facing_viewer_is_lit(self):
+        r = ImageRenderer(101, 101)
+        r.bond_radius = 0.5
+        white = (200, 200, 200)
+        r.render_bond(np.array([-1.0, 0.0, 5.0]), np.array([1.0, 0.0, 5.0]), white, white)
+        assert r.pixels[50, 50, 0] > 200 * r.ambient * 1.5

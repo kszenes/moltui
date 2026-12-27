@@ -31,6 +31,10 @@ _QUERY_TIMEOUT = 1.0
 # through the terminal's input. `is_supported` finds out: it fails over ssh, for example.
 shared_memory = False
 
+# Asks whether the terminal knows synchronized updates. It answers once it has read all that
+# was sent before, and Textual reports that as `TerminalSupportsSynchronizedOutput`.
+CONFIRM = "\x1b[?2026$p"
+
 # Combining characters that stand for the numbers 0, 1, 2, ... in a placeholder cell,
 # from kitty's rowcolumn-diacritics.txt.
 _DIACRITIC_RANGES = """

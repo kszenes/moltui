@@ -109,6 +109,7 @@ _EXPORT_CAMERA_DISTANCE = 400.0
 _DRAFT_PIXELS = 500_000
 _SHARP_PIXELS = 2_500_000
 _SHARP_DELAY = 0.15
+_CONFIRM_TIMEOUT = 5.0  # for terminals that never confirm an image
 # With fast images, the view glides after the keys instead of jumping from step to step.
 _GLIDE_INTERVAL = 1 / 60
 _GLIDE_TIME = 0.06  # seconds to cover about two thirds of the way
@@ -357,6 +358,9 @@ class MoleculeView(Widget):
         self._sharp_timer: Timer | None = None
         self._sharp_task: asyncio.Task[None] | None = None
         self._image_version = 0
+        self._unconfirmed_images = 0  # sent, but maybe still on their way to the terminal
+        self._confirm_timer: Timer | None = None
+        self._image_outdated = False  # the view changed while an image was on its way
         self._pending_motion = np.zeros(6)  # rotation angles, pan and zoom still to be shown
         self._glide_timer: Timer | None = None
         self._glided_at = 0.0
@@ -734,7 +738,7 @@ class MoleculeView(Widget):
     def _draw_image(
         self, mol: Molecule, scene: dict, size: tuple[int, int], area: tuple[int, int, int, int]
     ) -> None:
-        """Send a sharp image, or without a GPU a quick one until the view stops changing."""
+        """Send a sharp image, or if that is slow a small one until the view stops changing."""
         look = dict(_export_render_kwargs(self), isosurface_alpha=self.image_opacity)
         del look["cell_dash"]
         if not self.dark_bg:
@@ -754,23 +758,60 @@ class MoleculeView(Widget):
         version = self._image_version
         if self._sharp_timer is not None:
             self._sharp_timer.stop()
+        if self._unconfirmed_images:  # more would pile up, and the old one is gone until then
+            self._image_outdated = True
+            return
+        small = not kitty.shared_memory and size[0] * size[1] > _DRAFT_PIXELS
         if self._gpu is not None:
             try:
-                self._write_to_terminal(image(_SHARP_PIXELS, 2, self._gpu))
-                return
+                self._send_image(image(_DRAFT_PIXELS if small else _SHARP_PIXELS, 2, self._gpu))
+                if not small:
+                    return
             except Exception:  # e.g. the GPU was reset: go on without it
                 self._gpu = None
 
         async def sharpen() -> None:
+            if self._gpu is not None:
+                try:
+                    self._send_image(image(_SHARP_PIXELS, 2, self._gpu))
+                except Exception:
+                    self._gpu = None
+                    self._invalidate_cache()
+                return
             data = await asyncio.to_thread(image, _SHARP_PIXELS, 2)
             if version == self._image_version:  # else the view has changed meanwhile
-                self._write_to_terminal(data)
+                self._send_image(data)
 
         def start_sharpen() -> None:
             self._sharp_task = asyncio.create_task(sharpen())
 
         self._sharp_timer = self.set_timer(_SHARP_DELAY, start_sharpen)
-        self._write_to_terminal(image(_DRAFT_PIXELS, 1))
+        if self._gpu is None:
+            self._send_image(image(_DRAFT_PIXELS, 1))
+
+    def _send_image(self, data: str) -> None:
+        if not kitty.shared_memory:
+            data += kitty.CONFIRM
+            self._unconfirmed_images += 1
+            if self._confirm_timer is not None:
+                self._confirm_timer.stop()
+            self._confirm_timer = self.set_timer(_CONFIRM_TIMEOUT, self._stop_waiting)
+        self._write_to_terminal(data)
+
+    def confirm_image(self) -> None:
+        """The terminal has read an image: send the next one if the view has changed."""
+        self._unconfirmed_images = max(0, self._unconfirmed_images - 1)
+        if self._unconfirmed_images:
+            return
+        if self._confirm_timer is not None:
+            self._confirm_timer.stop()
+        if self._image_outdated:
+            self._image_outdated = False
+            self._invalidate_cache()
+
+    def _stop_waiting(self) -> None:
+        self._unconfirmed_images = 0
+        self.confirm_image()
 
     def _write_to_terminal(self, data: str) -> None:
         driver = self.app._driver
@@ -889,6 +930,10 @@ class MoltuiApp(App):
             yield NormalModePanel()
             yield VisualPanel()
         yield Footer()
+
+    def on_terminal_supports_synchronized_output(self) -> None:
+        if (view := self._query_molecule_view()) is not None:
+            view.confirm_image()
 
     def _build_display_geometry(self, *, replicate: bool | None = None) -> DisplayGeometry:
         """Build the molecule shown in the geometry sidebar."""

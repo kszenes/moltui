@@ -7,6 +7,7 @@ from base64 import b64decode
 import numpy as np
 import pytest
 from rich.cells import cell_len
+from textual.messages import TerminalSupportsSynchronizedOutput
 from textual.widgets import Header
 
 from moltui import kitty
@@ -99,10 +100,16 @@ def test_terminal_detection(reply, supported):
 def sent(monkeypatch) -> list[str]:
     """What the app writes to the terminal besides Textual's own output."""
     output: list[str] = []
+
+    def write(view: MoleculeView, data: str) -> None:
+        output.append(data)
+        if "\x1b[?2026$p" in data:  # the terminal answers once it has read the image
+            view.app.post_message(TerminalSupportsSynchronizedOutput())
+
     monkeypatch.setattr(kitty, "cell_size", lambda: CELL)
     monkeypatch.setattr(kitty, "shared_memory", False)
     monkeypatch.setattr("moltui.app._load_gpu_renderer", lambda: None)
-    monkeypatch.setattr(MoleculeView, "_write_to_terminal", lambda _, data: output.append(data))
+    monkeypatch.setattr(MoleculeView, "_write_to_terminal", write)
     return output
 
 
@@ -233,6 +240,7 @@ def gpu(sent, monkeypatch) -> _FakeGpu:
 
 @pytest.mark.asyncio
 async def test_gpu_draws_one_sharp_image_per_change(sent, gpu, monkeypatch):
+    monkeypatch.setattr("moltui.app._DRAFT_PIXELS", 10_000_000)  # small enough for any link
     app = MoltuiApp(_molecule(), use_kitty=True)
     async with app.run_test(size=(100, 30)) as pilot:
         await _until(pilot, lambda: gpu.frames)
@@ -254,6 +262,53 @@ async def test_gpu_draws_one_sharp_image_per_change(sent, gpu, monkeypatch):
         await _until(pilot, lambda: painted)
         text = "".join(view.render_line(y).text for y in range(view.size.height))
         assert "1" in text and "2" in text
+
+
+@pytest.mark.asyncio
+async def test_without_shared_memory_the_gpu_draws_a_small_image_first(sent, gpu, monkeypatch):
+    monkeypatch.setattr("moltui.app._DRAFT_PIXELS", 10_000)
+    app = MoltuiApp(_molecule(), use_kitty=True)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _until(pilot, lambda: gpu.frames)
+        await pilot.pause(0.4)
+        sent.clear()
+        app.action_rotate_left()
+        await _until(pilot, lambda: len(sent) == 2)
+        small, sharp = _images("".join(sent))
+        view = app.query_one(MoleculeView)
+        assert small.shape[0] * small.shape[1] == pytest.approx(10_000, rel=0.02)
+        assert sharp.shape[:2] == (view.size.height * CELL[1], view.size.width * CELL[0])
+        assert (sharp == 7).all()  # also from the GPU
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answers", [True, False])
+async def test_images_do_not_pile_up_on_a_slow_link(sent, gpu, monkeypatch, answers):
+    # Over ssh, a held key drew images faster than they arrived. kitty drops the old image
+    # when a new one starts, so the molecule was gone until the queue was empty.
+    app = MoltuiApp(_molecule(), use_kitty=True)
+    async with app.run_test(size=(100, 30)) as pilot:
+        await _until(pilot, lambda: gpu.frames)
+        await pilot.pause(0.4)
+        monkeypatch.setattr("moltui.app._CONFIRM_TIMEOUT", 60.0 if answers else 0.5)
+        monkeypatch.setattr(MoleculeView, "_write_to_terminal", lambda _, data: sent.append(data))
+        view = app.query_one(MoleculeView)
+        drawn = []
+        render = gpu.render
+        monkeypatch.setattr(
+            gpu,
+            "render",
+            lambda w, h, mol, rot, *a, **k: (drawn.append(rot), render(w, h, mol, rot, *a, **k))[1],
+        )
+        sent.clear()
+        for _ in range(5):
+            app.action_rotate_left()
+            await pilot.pause(0.01)
+        assert len(sent) == len(drawn) == 1
+        if answers:
+            app.post_message(TerminalSupportsSynchronizedOutput())
+        await _until(pilot, lambda: len(sent) > 1)
+        np.testing.assert_array_equal(drawn[1], view.rot_matrix)  # skips to the newest view
 
 
 @pytest.mark.asyncio

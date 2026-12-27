@@ -226,6 +226,20 @@ def test_transparent_lobes_blend_by_depth_without_seams():
     np.testing.assert_allclose(pixels[50, 50], [228, 6, 6], atol=2)
 
 
+def test_surface_normals_tipped_away_from_the_viewer_stay_dark():
+    # At the rim of a lobe the interpolated normals can point slightly away from the viewer.
+    # This one is on the side away from the light, so it must not be lit.
+    quad = _quad(0.0, (200, 200, 200))
+    toward_viewer = quad.normals[0]
+    light = np.array([0.4, 0.7, 0.0])
+    quad.normals[:] = -light / np.linalg.norm(light) - 0.1 * toward_viewer
+    atom = Molecule(atoms=[Atom(get_element("H"), np.array([0.0, 0.0, -2.0]))], bonds=[])
+    pixels, _ = render_scene(
+        60, 60, atom, np.eye(3), 6.0, isosurfaces=[quad], ambient=0.2, diffuse=0.8, atom_scale=0.01
+    )
+    assert 30 < pixels.max() <= 0.2 * 200 + 1
+
+
 @pytest.mark.asyncio
 async def test_export_opacity_slider_reaches_export(tmp_path, monkeypatch):
     seen = {}
